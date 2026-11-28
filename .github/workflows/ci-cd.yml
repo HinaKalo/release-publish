@@ -1,0 +1,86 @@
+# CI/CD: every push and pull request runs the tests and the security scan; a
+# push to main that passes both deploys to moon (HinaKalo/moon-infra).
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: 0.17.1
+  ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+
+jobs:
+  ci:
+    name: Test (Zig server, Go and C# SDKs, end to end)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Zig
+        run: |
+          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz
+          echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c -
+          sudo mkdir -p /opt/zig && sudo tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1
+          echo /opt/zig >> "$GITHUB_PATH"
+
+      - name: Zig format and unit tests
+        run: |
+          zig fmt --check build.zig src
+          zig build test
+
+      - name: Build
+        run: |
+          zig build -Doptimize=ReleaseSafe
+          echo "RELHUB_BIN=$PWD/zig-out/bin/relhub" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: stable
+
+      - name: Go SDK (against the real server)
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: End to end
+        run: scripts/e2e.sh
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: C# SDK (against the real server)
+        run: dotnet test sdk/csharp/tests/Relhub.Client.Tests -v q --nologo
+
+  security:
+    uses: HinaKalo/moon-infra/.github/workflows/security.yml@main
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+
+  deploy:
+    needs: [ci, security]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    concurrency:
+      group: moon-deploy
+      cancel-in-progress: false
+    uses: HinaKalo/moon-infra/.github/workflows/deploy.yml@main
+    permissions:
+      contents: read
+      packages: write
+      id-token: write

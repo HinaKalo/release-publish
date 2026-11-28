@@ -1,0 +1,102 @@
+<h1 id="快速接入">快速接入</h1>
+<p>本页用最短的路径走完一遍：管理员建应用 → 签发应用 token → 发布第一个版本 → 客户端检查更新、下载并校验。概念解释见 <a href="docs/Home">首页</a>。</p>
+<p>下文中：</p>
+<ul>
+<li><code>$RELHUB_URL</code> 是服务器的基础地址，包括反向代理加的路径前缀，例如 <code>https://host/release</code>；</li>
+<li>示例应用 id 是 <code>nightdesk</code>，平台是 <code>win-x64</code> 和 <code>android</code>。</li>
+</ul>
+<h2 id="1-管理员创建应用">1. 管理员：创建应用</h2>
+<p>只做一次。在服务器本机上，<code>relhub</code> 命令默认连 <code>http://127.0.0.1:18790</code> 并自动读取数据目录里的管理员 token：</p>
+<pre><code class="language-sh">relhub app create -id nightdesk -name &quot;NightDesk&quot; -desc &quot;远程桌面&quot;
+# created app nightdesk (NightDesk)
+</code></pre>
+<p>用 curl（需要管理员 token）：</p>
+<pre><code class="language-sh">curl -fsS -X POST &quot;$RELHUB_URL/v1/apps&quot; \
+  -H &quot;Authorization: Bearer $ADMIN_TOKEN&quot; -H 'Content-Type: application/json' \
+  -d '{&quot;id&quot;:&quot;nightdesk&quot;,&quot;name&quot;:&quot;NightDesk&quot;,&quot;description&quot;:&quot;远程桌面&quot;}'
+</code></pre>
+<h2 id="2-管理员签发应用专用-token">2. 管理员：签发应用专用 token</h2>
+<p>不要把管理员 token 交给开发者或 CI。给每个应用签发一个只能操作它的 token：</p>
+<pre><code class="language-sh">relhub token create -name ci-nightdesk -app nightdesk
+# rl_…                                      &lt;- 明文只显示这一次，立刻存进密钥库
+# token d763bd18aeab (ci-nightdesk) created; the secret above is shown only once
+</code></pre>
+<p>服务端只保存 token 的哈希，丢了只能重新签发；泄露时用 <code>relhub token revoke -id &lt;ID&gt;</code> 吊销。<code>-app a,b</code> 可以一次授权多个应用。</p>
+<p>同时把服务端的<strong>签名公钥</strong>交给客户端开发者，他们要把它内置进应用：</p>
+<pre><code class="language-sh">relhub keys
+# KEY ID            ACTIVE  PUBLIC KEY (base64 Ed25519)
+# &lt;key id&gt;          true    &lt;公钥&gt;
+</code></pre>
+<p>也可以匿名访问 <code>GET $RELHUB_URL/v1/info</code> 查看。</p>
+<h2 id="3-发布一个版本">3. 发布一个版本</h2>
+<h3 id="用-cli">用 CLI</h3>
+<p>在任意一台能访问服务器的机器上：</p>
+<pre><code class="language-sh">export RELHUB_URL=https://host/release
+export RELHUB_TOKEN=rl_…            # 第 2 步得到的应用 token
+
+# Windows：versionCode 可以省略，按 主×10000+次×100+补丁 推导（1.6.1 -&gt; 10601）
+relhub publish -app nightdesk -platform win-x64 -file nightdesk.zip -version 1.6.1 -notes &quot;首个版本&quot;
+
+# Android：必须显式给 versionCode，且等于 APK 自身的 versionCode
+relhub publish -app nightdesk -platform android -file app-release.apk -version 1.3.1 -code 10 -notes &quot;修复鼠标问题&quot;
+</code></pre>
+<p>常用参数：<code>-channel beta</code> 发到 beta 渠道；<code>-no-channel</code> 只上传不上线；<code>-force</code> 把本次版本设为强制更新下限；<code>-notes-file CHANGELOG.md</code> 从文件读更新说明。</p>
+<h3 id="用-curl">用 curl</h3>
+<pre><code class="language-sh">curl -fsS -X POST &quot;$RELHUB_URL/v1/apps/nightdesk/android/releases&quot; \
+  -H &quot;Authorization: Bearer $RELHUB_TOKEN&quot; \
+  -F versionCode=10 -F versionName=1.3.1 -F notes='修复鼠标问题' \
+  -F file=@app-release.apk
+</code></pre>
+<p><code>file</code> <strong>必须是最后一个</strong>表单字段，这样版本号过低之类的错误能在传输安装包之前就被拒绝。成功返回 <code>201</code> 和 <code>{&quot;release&quot;:…,&quot;manifest&quot;:…}</code>。</p>
+<h3 id="验证">验证</h3>
+<pre><code class="language-sh">relhub check -app nightdesk -platform android -code 8; echo $?
+# update available: nightdesk (8) -&gt; 1.3.1 (10)
+# 退出码：0 已是最新，10 有可选更新，20 有强制更新
+</code></pre>
+<h2 id="4-客户端检查更新">4. 客户端：检查更新</h2>
+<p>应用每次启动、以及之后每隔几小时调用一次：</p>
+<pre><code>GET /v1/apps/{app}/check?platform=&lt;平台&gt;&amp;versionCode=&lt;已安装的 versionCode&gt;&amp;channel=&lt;渠道&gt;
+</code></pre>
+<ul>
+<li><code>versionCode</code>：当前安装版本的 versionCode，不知道时传 <code>0</code>；</li>
+<li><code>channel</code>：可省略，默认 <code>stable</code>。</li>
+</ul>
+<pre><code class="language-sh">curl -fsS &quot;$RELHUB_URL/v1/apps/nightdesk/check?platform=android&amp;versionCode=8&amp;channel=stable&quot;
+</code></pre>
+<pre><code class="language-json">{&quot;app&quot;:&quot;nightdesk&quot;,&quot;platform&quot;:&quot;android&quot;,&quot;channel&quot;:&quot;stable&quot;,&quot;currentVersionCode&quot;:8,
+ &quot;updateAvailable&quot;:true,&quot;mandatory&quot;:false,
+ &quot;manifest&quot;:{&quot;app&quot;:&quot;nightdesk&quot;,&quot;platform&quot;:&quot;android&quot;,&quot;channel&quot;:&quot;stable&quot;,&quot;versionCode&quot;:10,
+             &quot;versionName&quot;:&quot;1.3.1&quot;,&quot;file&quot;:&quot;nightdesk-1.3.1-android.apk&quot;,&quot;size&quot;:55076236,
+             &quot;sha256&quot;:&quot;…&quot;,&quot;minVersionCode&quot;:0,&quot;notes&quot;:&quot;…&quot;,&quot;publishedAt&quot;:&quot;…&quot;,
+             &quot;keyId&quot;:&quot;…&quot;,&quot;signature&quot;:&quot;…&quot;},
+ &quot;downloadPath&quot;:&quot;v1/apps/nightdesk/android/releases/10/download&quot;}
+</code></pre>
+<p>渠道上还没有任何发布时返回 <code>404 not_found</code>；应用被下架时返回 <code>403 app_delisted</code>。各错误的处理方式见 <a href="docs/Errors">错误码</a>。</p>
+<p>想在新版本发布的那一刻就收到通知，用长轮询 <code>GET /v1/apps/{app}/watch?…&amp;wait=50</code>：有更新立即返回同样的结果，否则最多挂起 50 秒后返回 <code>204</code>，然后再调一次。</p>
+<h2 id="5-客户端下载并校验">5. 客户端：下载并校验</h2>
+<ol>
+<li><strong>验签</strong>：用内置公钥验证 <code>manifest.signature</code>，并确认 <code>manifest.app/platform/channel</code> 是你请求的那几个值。</li>
+<li><strong>自己判断</strong>：<code>manifest.versionCode &gt; 已安装</code> 才更新；<code>manifest.minVersionCode &gt; 已安装</code> 时为强制更新。不要依赖未签名的 <code>updateAvailable</code> / <code>mandatory</code>。</li>
+<li><strong>下载</strong>：<code>GET $RELHUB_URL/{downloadPath}</code>，下载地址用你自己配置的基础地址拼出来；中断后用 <code>Range</code> 续传（建议同时带 <code>If-Range: &quot;&lt;sha256&gt;&quot;</code>）。</li>
+<li><strong>校验</strong>：文件大小等于 <code>manifest.size</code>，SHA-256 等于 <code>manifest.sha256</code>，否则丢弃。</li>
+<li><strong>安装</strong>：Android 交给 <code>PackageInstaller</code>（系统还会检查签名证书一致），桌面端替换文件后重启。</li>
+</ol>
+<p>用 SDK 时以上步骤都是一两行代码：</p>
+<pre><code class="language-go">keys, _ := relclient.ParseTrustedKeys(&quot;&lt;base64 公钥&gt;&quot;)
+c, _ := relclient.New(&quot;https://host/release&quot;, relclient.WithTrustedKeys(keys...))
+u, err := c.Check(ctx, relclient.Target{App: &quot;nightdesk&quot;, Platform: &quot;win-x64&quot;}, installed)
+if err == nil &amp;&amp; u.UpdateAvailable {
+	err = c.Download(ctx, *u.Manifest, &quot;update.zip&quot;, nil) // 续传 + 校验大小和 SHA-256
+}
+</code></pre>
+<pre><code class="language-csharp">using var client = new RelhubClient(&quot;https://host/release&quot;, new RelhubClientOptions().TrustKey(&quot;&lt;base64 公钥&gt;&quot;));
+var update = await client.CheckAsync(new Target(&quot;nightdesk&quot;, &quot;win-x64&quot;), installedVersionCode);
+if (update.UpdateAvailable)
+    await client.DownloadAsync(update.Manifest!, &quot;update.zip&quot;);
+</code></pre>
+<p>详细用法见 <a href="docs/Go-SDK">Go SDK</a> 和 <a href="docs/CSharp-SDK">C# SDK</a>；其他语言按 <a href="docs/REST-API">REST API 与 JSON-RPC</a> 实现。</p>
+<h2 id="下一步">下一步</h2>
+<ul>
+<li>把发布放进流水线：<a href="docs/Publish-CI">CI 自动发布</a></li>
+<li>灰度（先 beta 后 stable）、强制更新、回滚：<code>relhub channel promote</code> / <code>relhub channel min</code> / <code>relhub yank</code>，见 <code>docs/OPERATIONS.md</code> 第 4、5 节</li>
+</ul>

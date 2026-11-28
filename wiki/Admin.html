@@ -1,0 +1,104 @@
+<h1 id="管理面板">管理面板</h1>
+<p>服务端在 <code>/admin</code> 提供一个网页管理面板，用来查看所有应用（包括已下架的），并对应用做<strong>下架 / 上架</strong>。同样的操作也可以通过 REST、JSON-RPC 和 <code>relhub</code> 命令行完成。</p>
+<h2 id="登录">登录</h2>
+<p>打开 <code>{服务器地址}/admin</code>，输入管理员密码登录。密码只用于网页面板；API 和命令行仍然用管理员 token（<code>Authorization: Bearer …</code>）。</p>
+<h3 id="配置管理员密码">配置管理员密码</h3>
+<p>程序<strong>没有</strong>内置默认密码：两个变量都没配置时，管理面板保持关闭（启动日志会提示），API 和命令行不受影响。在服务端的环境变量里二选一（同时设置时明文优先）：</p>
+<table>
+<thead>
+<tr>
+<th>变量</th>
+<th>内容</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>RELHUB_ADMIN_PASSWORD_HASH</code></td>
+<td>密码的哈希（<strong>推荐</strong>：配置文件里不出现明文；也可用 <code>-admin-password-hash</code> 参数）</td>
+</tr>
+<tr>
+<td><code>RELHUB_ADMIN_PASSWORD</code></td>
+<td>明文密码（启动时哈希；任何能读到配置文件或进程环境的人都能看到）</td>
+</tr>
+</tbody>
+</table>
+<p>生成哈希：</p>
+<pre><code class="language-sh">relhub admin hash-password
+</code></pre>
+<p>按提示输入密码（至少 12 个字符），把输出的哈希写进 <code>RELHUB_ADMIN_PASSWORD_HASH</code>，然后重启服务。在 moon 的容器平台上，它放在 <code>/srv/apps/release-publish/secrets.env</code>，改完后重新部署或重启容器即可。哈希格式为 <code>pbkdf2-sha256$&lt;迭代次数&gt;$&lt;盐&gt;$&lt;密钥&gt;</code>。</p>
+<p>登录后浏览器得到一个 12 小时有效的会话 cookie（HttpOnly、SameSite=Strict）；服务重启或改密码后需要重新登录。同一客户端 15 分钟内输错 5 次密码会被暂时拒绝（<code>429</code>），直到时间窗口结束。</p>
+<p>注意：</p>
+<ul>
+<li>不要把密码或哈希提交进仓库；<code>deploy/secrets.env.example</code> 里只放变量名和说明；</li>
+<li>选一个足够长的随机密码，面板应只在内网 / 反向代理后面开放；</li>
+<li>怀疑泄露时，生成新哈希替换旧值并重启即可。</li>
+</ul>
+<h2 id="下架与上架">下架与上架</h2>
+<h3 id="下架delist意味着什么">下架（delist）意味着什么</h3>
+<p>下架是管理员对<strong>整个应用</strong>的开关（不区分平台和渠道）。下架后，对<strong>匿名调用者</strong>（不带 token 的请求，例如普通用户的浏览器和已安装的客户端）：</p>
+<ul>
+<li>应用从公开列表（首页、<code>GET /v1/apps</code>、<code>app.list</code>）中消失；</li>
+<li>以下请求全部返回 <code>403</code>，错误码 <code>app_delisted</code>，消息形如 <code>应用 &quot;nightdesk&quot; 已下架，请联系管理员上架</code>：
+<ul>
+<li>应用详情 <code>GET /v1/apps/{app}</code>（<code>app.get</code>）</li>
+<li>检查更新 <code>GET /v1/apps/{app}/check</code>（<code>update.check</code>）</li>
+<li>长轮询 <code>GET /v1/apps/{app}/watch</code>（<code>update.wait</code>）</li>
+<li>最新清单 <code>GET /v1/apps/{app}/{platform}/latest</code>（<code>release.latest</code>）</li>
+<li>版本列表与详情 <code>GET …/releases</code>、<code>GET …/releases/{versionCode}</code>（<code>release.list</code>、<code>release.get</code>）</li>
+<li>下载 <code>GET …/releases/{code}/download</code> 和 <code>GET …/latest/download</code></li>
+</ul>
+</li>
+</ul>
+<p>对<strong>管理员 token</strong> 和<strong>这个应用自己的 token</strong>，一切照旧：仍然能看到应用、检查更新、下载，也仍然能发布、promote、改下限、撤回。所以下架不会打断 CI，你可以在下架状态下继续发布修复版，准备好了再上架。</p>
+<p>下架<strong>不会删除</strong>任何数据：发行版本、渠道指针、统计、token 都保留。</p>
+<p>已经安装的客户端会在下次检查更新时收到 <code>app_delisted</code>。客户端应当显示服务端给出的消息、不要循环重试，见 <a href="docs/Errors">错误码</a>。</p>
+<h3 id="上架relist">上架（relist）</h3>
+<p>撤销下架，应用恢复到下架前的状态，匿名调用者又能看到和下载它。</p>
+<h3 id="怎么操作">怎么操作</h3>
+<p><strong>网页</strong>：在 <code>/admin</code> 的应用列表里点对应应用的「下架」/「上架」按钮。</p>
+<p><strong>命令行</strong>（在服务器本机自动使用管理员 token；在其他机器上设置 <code>RELHUB_URL</code> 和管理员 <code>RELHUB_TOKEN</code>）：</p>
+<pre><code class="language-sh">relhub app delist -id nightdesk
+relhub app relist -id nightdesk
+</code></pre>
+<p><strong>REST</strong>（需要管理员 token）：</p>
+<pre><code class="language-sh">curl -fsS -X POST &quot;$RELHUB_URL/v1/apps/nightdesk/delist&quot; -H &quot;Authorization: Bearer $ADMIN_TOKEN&quot;
+curl -fsS -X POST &quot;$RELHUB_URL/v1/apps/nightdesk/relist&quot; -H &quot;Authorization: Bearer $ADMIN_TOKEN&quot;
+</code></pre>
+<p><strong>JSON-RPC</strong>（需要管理员 token）：</p>
+<pre><code class="language-sh">curl -fsS &quot;$RELHUB_URL/v1/rpc&quot; -H &quot;Authorization: Bearer $ADMIN_TOKEN&quot; -H 'Content-Type: application/json' \
+  -d '{&quot;jsonrpc&quot;:&quot;2.0&quot;,&quot;id&quot;:1,&quot;method&quot;:&quot;app.delist&quot;,&quot;params&quot;:{&quot;app&quot;:&quot;nightdesk&quot;}}'
+</code></pre>
+<p>上架把方法换成 <code>app.relist</code>。</p>
+<p>应用 token 调用这些接口会得到 <code>403 forbidden</code>：下架和上架只有管理员能做。</p>
+<h2 id="下架撤回强制更新的区别">下架、撤回、强制更新的区别</h2>
+<table>
+<thead>
+<tr>
+<th>操作</th>
+<th>作用范围</th>
+<th>谁能做</th>
+<th>效果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>下架（delist）</td>
+<td>整个应用</td>
+<td>管理员</td>
+<td>匿名调用者看不到、查不到更新、下载不了；数据全部保留，随时上架</td>
+</tr>
+<tr>
+<td>撤回（yank）</td>
+<td>某个平台的某个版本</td>
+<td>管理员或应用 token</td>
+<td>这个版本不能再被提供和下载；其他版本不受影响</td>
+</tr>
+<tr>
+<td>强制更新（minVersionCode）</td>
+<td>某个平台的某个渠道</td>
+<td>管理员或应用 token</td>
+<td>低于下限的客户端必须更新到渠道当前版本</td>
+</tr>
+</tbody>
+</table>
+<p>想停止推送一个有问题的版本，用撤回 + promote 回旧版本（见 <code>docs/OPERATIONS.md</code> 第 5 节）；想让整个应用暂时对外不可见，才用下架。</p>

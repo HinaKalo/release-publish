@@ -1,0 +1,24 @@
+# a relhub binary built in the repository root (install.sh builds into ~/.local/bin)
+/relhub
+/relhub.exe
+
+# Go test and coverage output
+*.test
+*.out
+*.cover
+coverage.*
+
+# the server's data directory must never be committed (keys, admin.token, tokens.json, packages)
+/data/
+/release-publish-data/
+*.ed25519
+admin.token
+tokens.json
+
+.DS_Store
+
+# Zig
+.zig-cache/
+zig-out/
+zig-pkg/
+secrets.env

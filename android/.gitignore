@@ -1,0 +1,9 @@
+# Android build output and the machine-specific SDK path
+local.properties
+.gradle/
+.kotlin/
+build/
+app/build/
+*.iml
+.idea/
+captures/

@@ -1,0 +1,811 @@
+<h1 id="go-sdk-使用文档relclient">Go SDK 使用文档（<code>relclient</code>）</h1>
+<p><code>relhub/pkg/relclient</code> 是 release-publish 的官方 Go 客户端：让一个应用用几行代码接入「检查更新 → 下载 → 校验」，也让 CI 和脚本用同一个包发布、管理发行版本。</p>
+<ul>
+<li>只依赖 Go 标准库，没有第三方依赖，<code>CGO_ENABLED=0</code> 即可构建。
+（服务端从 2026-11 起用 gin；<code>pkg/relclient</code>、<code>pkg/relproto</code> 仍只用标准库。用 <code>replace relhub =&gt; …</code> 引入时，<code>go.mod</code> 里会出现 gin 的间接要求，第一次需要 <code>go mod tidy</code> 补齐 <code>go.sum</code>，编译出的程序不含 gin。）</li>
+<li>已验证可为 <code>windows/amd64</code>、<code>windows/arm64</code>、<code>linux/arm64</code>、<code>android/arm64</code> 交叉编译。</li>
+<li><code>Client</code> 并发安全，一个进程里建一个、到处共用即可。</li>
+<li>协议细节（REST 路径、JSON-RPC、签名载荷）见 <a href="docs/REST-API">REST-API</a>；服务端的安装、发布流程和运维见 docs/OPERATIONS.md。C# 应用请用 <a href="docs/CSharp-SDK">C# SDK</a>；其他语言（Kotlin、shell）按 REST-API 页的协议自行接入。</li>
+</ul>
+<h2 id="目录">目录</h2>
+<ol>
+<li><a href="docs/Go-SDK#1-%E4%BA%94%E5%88%86%E9%92%9F%E4%B8%8A%E6%89%8B">五分钟上手</a></li>
+<li><a href="docs/Go-SDK#2-%E6%8A%8A-sdk-%E5%BC%95%E5%85%A5%E4%BD%A0%E7%9A%84%E9%A1%B9%E7%9B%AE">把 SDK 引入你的项目</a></li>
+<li><a href="docs/Go-SDK#3-%E5%BF%85%E9%A1%BB%E5%85%88%E6%87%82%E7%9A%84%E4%BA%94%E4%B8%AA%E6%A6%82%E5%BF%B5">必须先懂的五个概念</a></li>
+<li><a href="docs/Go-SDK#4-%E5%88%9B%E5%BB%BA%E5%AE%A2%E6%88%B7%E7%AB%AF">创建客户端</a></li>
+<li><a href="docs/Go-SDK#5-%E6%A3%80%E6%9F%A5%E6%9B%B4%E6%96%B0-check">检查更新 <code>Check</code></a></li>
+<li><a href="docs/Go-SDK#6-%E4%B8%8B%E8%BD%BD-download">下载 <code>Download</code></a></li>
+<li><a href="docs/Go-SDK#7-%E7%AD%89%E5%BE%85%E6%96%B0%E7%89%88%E6%9C%AC-watch--watchloop">等待新版本 <code>Watch</code> / <code>WatchLoop</code></a></li>
+<li><a href="docs/Go-SDK#8-%E6%9F%A5%E8%AF%A2">查询</a></li>
+<li><a href="docs/Go-SDK#9-%E5%8F%91%E5%B8%83-publish">发布 <code>Publish</code></a></li>
+<li><a href="docs/Go-SDK#10-%E7%AE%A1%E7%90%86%E6%8E%A5%E5%8F%A3">管理接口</a></li>
+<li><a href="docs/Go-SDK#11-json-rpc-call">JSON-RPC <code>Call</code></a></li>
+<li><a href="docs/Go-SDK#12-%E9%94%99%E8%AF%AF%E5%A4%84%E7%90%86">错误处理</a></li>
+<li><a href="docs/Go-SDK#13-%E9%9B%86%E6%88%90%E6%96%B9%E6%A1%88">集成方案</a></li>
+<li><a href="docs/Go-SDK#14-%E6%B5%8B%E8%AF%95%E4%BD%A0%E7%9A%84%E9%9B%86%E6%88%90">测试你的集成</a></li>
+<li><a href="docs/Go-SDK#15-%E6%8E%92%E9%9A%9C">排障</a></li>
+<li><a href="docs/Go-SDK#16-api-%E9%80%9F%E6%9F%A5">API 速查</a></li>
+</ol>
+<hr>
+<h2 id="1-五分钟上手">1. 五分钟上手</h2>
+<p>一个完整的「检查并下载更新」程序，已放在仓库里并实测通过：<code>examples/selfupdate/main.go</code>。核心就这些：</p>
+<pre><code class="language-go">package main
+
+import (
+	&quot;context&quot;
+	&quot;fmt&quot;
+	&quot;log&quot;
+
+	&quot;relhub/pkg/relclient&quot;
+)
+
+// 发行服务的公钥（relhub keys 可查看），编译进应用。
+const pinnedKey = &quot;k4thZR+OVYSGAT/9j5F39csgGqTL0t3X6GYdNCmuRI8=&quot;
+
+func main() {
+	keys, err := relclient.ParseTrustedKeys(pinnedKey)
+	if err != nil {
+		log.Fatal(err)
+	}
+	c, err := relclient.New(&quot;https://release.moonl.cloud&quot;,
+		relclient.WithTrustedKeys(keys...))
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	ctx := context.Background()
+	const installed = 10601 // 当前运行版本的 versionCode
+	u, err := c.Check(ctx, relclient.Target{App: &quot;nightdesk&quot;, Platform: &quot;win-x64&quot;}, installed)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if !u.UpdateAvailable {
+		fmt.Println(&quot;已是最新&quot;)
+		return
+	}
+	fmt.Printf(&quot;新版本 %s，强制更新: %v\n&quot;, u.Manifest.VersionName, u.Mandatory)
+
+	// 续传、校验大小和 SHA-256，通过后才改名到位。
+	if err := c.Download(ctx, *u.Manifest, &quot;update.zip&quot;, nil); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(&quot;update.zip 已下载并校验&quot;)
+}
+</code></pre>
+<p>命令行直接试用参考实现（把 <code>&lt;公钥&gt;</code> 换成 <code>relhub keys</code> 输出的那一行）：</p>
+<pre><code class="language-sh">go run ./examples/selfupdate \
+  -url https://release.moonl.cloud -keys &lt;公钥&gt; \
+  -app nightdesk -platform win-x64 -code 10601 -out update.zip
+# -watch：不立即回答，等到下一个新版本发布再下载
+</code></pre>
+<hr>
+<h2 id="2-把-sdk-引入你的项目">2. 把 SDK 引入你的项目</h2>
+<p>模块名是 <code>relhub</code>（没有域名，不能 <code>go get</code>）。有三种引入方式，<strong>第一种最省事</strong>：</p>
+<h3 id="方式-areplace-指向本机源码同一台机器开发">方式 A：<code>replace</code> 指向本机源码（同一台机器开发）</h3>
+<p>在你的应用的 <code>go.mod</code> 里：</p>
+<pre><code>module example.com/nightdesk
+
+go 1.24
+
+require relhub v0.0.0
+
+replace relhub =&gt; /path/to/release-publish
+</code></pre>
+<p>然后 <code>import &quot;relhub/pkg/relclient&quot;</code> 和 <code>import &quot;relhub/pkg/relproto&quot;</code> 即可。<code>go build</code>、<code>go mod tidy</code>、<code>go vet</code> 以及 Windows / Android 的交叉编译都已实测通过。</p>
+<p>只有 <code>pkg/</code> 下的两个包可以被外部引用；<code>internal/</code> 是服务端实现，Go 不允许外部导入。</p>
+<h3 id="方式-bgo-mod-vendorci-或别的机器构建">方式 B：<code>go mod vendor</code>（CI 或别的机器构建）</h3>
+<p>先按方式 A 配好，再在你的应用目录执行：</p>
+<pre><code class="language-sh">go mod vendor           # 把 relhub/pkg/... 复制进 vendor/，提交 vendor/
+go build -mod=vendor ./...
+</code></pre>
+<p>之后构建不再依赖 <code>/path/to/release-publish</code> 这个路径。</p>
+<h3 id="方式-c直接复制">方式 C：直接复制</h3>
+<p>把 <code>pkg/relclient</code> 和 <code>pkg/relproto</code> 两个目录复制进你的仓库，把里面的 <code>relhub/pkg/...</code> 导入路径改成你自己的模块路径。适合不想碰 <code>replace</code> 的小项目。升级 SDK 时需要手动同步。</p>
+<blockquote>
+<p><code>relproto</code> 是服务端、SDK、CLI 共用的协议包（Manifest 签名/验签、错误码、类型）。你的应用会用到其中的 <code>relproto.CheckResult</code>、<code>relproto.Error</code>、<code>relproto.Manifest</code> 等类型。</p>
+</blockquote>
+<hr>
+<h2 id="3-必须先懂的五个概念">3. 必须先懂的五个概念</h2>
+<table>
+<thead>
+<tr>
+<th>概念</th>
+<th>一句话</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Target</strong></td>
+<td>要更新什么：<code>App</code>（应用 id）+ <code>Platform</code>（<code>android</code>、<code>win-x64</code>…）+ <code>Channel</code>（默认 <code>stable</code>）。</td>
+</tr>
+<tr>
+<td><strong>versionCode</strong></td>
+<td>整数版本号，<strong>越大越新</strong>，每个 platform 内严格递增。Android 必须等于 APK 的 <code>versionCode</code>。检查更新时传「当前安装版本」的 versionCode。<code>versionName</code>（如 <code>1.6.1</code>）只用于展示。</td>
+</tr>
+<tr>
+<td><strong>channel</strong></td>
+<td>渠道。<code>stable</code> 是默认；可以有 <code>beta</code> 等。渠道只是指向某个 release 的指针，外加一个强制更新下限 <code>minVersionCode</code>。</td>
+</tr>
+<tr>
+<td><strong>manifest</strong></td>
+<td>服务端对「某渠道当前提供什么」的签名描述（应用、平台、渠道、版本、文件名、大小、SHA-256、下限、说明的哈希）。</td>
+</tr>
+<tr>
+<td><strong>公钥固定</strong></td>
+<td>把服务端的 Ed25519 公钥编译进应用，用 <code>WithTrustedKeys</code> 传给 SDK。这样即使服务端或网络被冒充，伪造的清单也过不了验签。</td>
+</tr>
+</tbody>
+</table>
+<p>SDK 的安全约定：</p>
+<ul>
+<li>响应里的 <code>updateAvailable</code>、<code>mandatory</code> 没有签名，<strong>SDK 不采信</strong>，而是用签名过的 manifest 在本地重新计算：<code>UpdateAvailable = manifest.versionCode &gt; 已安装</code>，<code>Mandatory = UpdateAvailable &amp;&amp; manifest.minVersionCode &gt; 已安装</code>。</li>
+<li>SDK 会核对 manifest 里的 app/platform/channel 与你请求的一致（防止拿别的应用的合法签名来冒充）。</li>
+<li>下载 URL 一律用「你配置的 base URL + manifest 推出的路径」，不使用服务端发来的任意 URL。</li>
+</ul>
+<hr>
+<h2 id="4-创建客户端">4. 创建客户端</h2>
+<pre><code class="language-go">c, err := relclient.New(baseURL, opts...)
+</code></pre>
+<p><code>baseURL</code> 是服务地址加上反向代理的路径前缀，本机部署为 <code>https://release.moonl.cloud</code>。末尾斜杠会被去掉；非 <code>http(s)</code> 地址返回错误。</p>
+<table>
+<thead>
+<tr>
+<th>选项</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>WithTrustedKeys(keys ...ed25519.PublicKey)</code></td>
+<td>固定签名公钥。设置后，SDK 交出的每个 manifest 都已验签。<strong>强烈建议。</strong> 不设置则只校验清单格式和包的 SHA-256，只能防损坏，防不了被冒充的服务端。可传多个，用于密钥轮换期间。</td>
+</tr>
+<tr>
+<td><code>WithToken(token)</code></td>
+<td>写操作（发布、promote、yank、管理）用的 Bearer token。纯更新检查的应用不要带 token。</td>
+</tr>
+<tr>
+<td><code>WithHTTPClient(h)</code></td>
+<td>自定义 <code>http.Client</code>（代理、TLS 根证书、Transport）。<strong>不要设置 <code>Client.Timeout</code></strong>：下载和长轮询的耗时不固定，用 <code>context</code> 控制超时。</td>
+</tr>
+<tr>
+<td><code>WithUserAgent(ua)</code></td>
+<td>设置 User-Agent，默认 <code>relclient/1</code>，建议填「应用名/版本」，便于看日志。</td>
+</tr>
+<tr>
+<td><code>WithFallbackURLs(urls ...string)</code></td>
+<td>备用服务器（持有同样的发布、用同一把密钥签名的另一台服务器）。读请求连不上、或遇到 5xx / 429 时换下一台；4xx 是最终答案，不换；写请求永远只发给主地址。有备用地址时默认 HTTP 客户端的连接超时是 5 秒。</td>
+</tr>
+<tr>
+<td><code>WithFailbackAfter(d)</code></td>
+<td>切到备用地址后多久再试主地址，默认 5 分钟。</td>
+</tr>
+<tr>
+<td><code>WithRetryPause(initial, max)</code></td>
+<td><code>WatchLoop</code> 网络出错后的重试间隔：从 <code>initial</code> 起翻倍到 <code>max</code>，默认 1 秒到 1 分钟。</td>
+</tr>
+</tbody>
+</table>
+<p>辅助函数：</p>
+<ul>
+<li><code>relclient.ParseTrustedKeys(b64 ...string) ([]ed25519.PublicKey, error)</code>：把 base64 文本公钥解码成 SDK 要的格式。</li>
+<li><code>c.BaseURL()</code>：返回规范化后的主服务地址。</li>
+<li><code>c.ActiveURL()</code>：下一次读请求最先访问的服务器：主地址，或上次应答的备用地址。</li>
+</ul>
+<pre><code class="language-go">c, _ := relclient.New(&quot;https://release.moonl.cloud&quot;,
+    relclient.WithFallbackURLs(&quot;https://mirror.example.com&quot;),
+    relclient.WithTrustedKeys(pinned...)) // 公钥只钉一把：两台服务器用同一把密钥
+</code></pre>
+<h3 id="怎么拿到公钥">怎么拿到公钥</h3>
+<pre><code class="language-sh">relhub keys
+# KEY ID            ACTIVE  PUBLIC KEY (base64 Ed25519)
+# f5faa9f9858b789f  true    k4thZR+OVYSGAT/9j5F39csgGqTL0t3X6GYdNCmuRI8=
+</code></pre>
+<p>本机这个实例的公钥就是上面这一行。把它写进应用的代码或配置里。<strong>不要在运行时从同一台服务器取公钥</strong>（<code>GET /v1/info</code> 能取到，但那样等于没验证）。</p>
+<hr>
+<h2 id="5-检查更新-check">5. 检查更新 <code>Check</code></h2>
+<pre><code class="language-go">func (c *Client) Check(ctx context.Context, t Target, have int64) (*relproto.CheckResult, error)
+</code></pre>
+<p><code>have</code> 是当前已安装版本的 versionCode，未知时传 0。返回的 <code>CheckResult</code>：</p>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>UpdateAvailable</code></td>
+<td>渠道提供的版本比 <code>have</code> 新（本地重算）。</td>
+</tr>
+<tr>
+<td><code>Mandatory</code></td>
+<td>必须更新：<code>UpdateAvailable</code> 且渠道的 <code>minVersionCode &gt; have</code>（本地重算）。</td>
+</tr>
+<tr>
+<td><code>Manifest</code></td>
+<td>已验签的清单：<code>VersionCode</code>、<code>VersionName</code>、<code>File</code>、<code>Size</code>、<code>SHA256</code>、<code>MinVersionCode</code>、<code>Notes</code>、<code>PublishedAt</code>、<code>KeyID</code>。</td>
+</tr>
+<tr>
+<td><code>CurrentVersionCode</code></td>
+<td>即你传入的 <code>have</code>。</td>
+</tr>
+<tr>
+<td><code>DownloadPath</code></td>
+<td>相对下载路径；<code>Download</code> 内部自己推导，一般不用。</td>
+</tr>
+</tbody>
+</table>
+<p>要点：</p>
+<ul>
+<li>即使没有更新（<code>UpdateAvailable == false</code>），<code>Manifest</code> 也在，可以用来显示「当前最新是 x.y.z」。</li>
+<li>服务端会按「已安装版本」统计每次检查，所以<strong>每次启动检查一次</strong>就能在 <code>relhub stats</code> 里看到各版本的分布。</li>
+<li>渠道上还没有发布过任何版本、或应用不存在，返回 <code>not_found</code>。</li>
+</ul>
+<pre><code class="language-go">ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+defer cancel()
+
+u, err := c.Check(ctx, relclient.Target{App: &quot;nightdesk&quot;, Platform: &quot;android&quot;}, installed)
+var apiErr *relproto.Error
+switch {
+case errors.As(err, &amp;apiErr) &amp;&amp; apiErr.Code == relproto.CodeNotFound:
+	// 还没发布过
+case err != nil:
+	// 离线、服务不可用、验签失败……不要打断用户，记录日志，下次再查
+case !u.UpdateAvailable:
+	// 已是最新
+case u.Mandatory:
+	// 强制更新：阻塞界面，必须更新后才能继续使用
+default:
+	// 可选更新：展示 u.Manifest.Notes，让用户决定
+}
+</code></pre>
+<p>建议：检查更新是「尽力而为」，失败不要弹错误给用户；只有 <code>Mandatory</code> 时才需要持续重试。</p>
+<hr>
+<h2 id="6-下载-download">6. 下载 <code>Download</code></h2>
+<pre><code class="language-go">func (c *Client) Download(ctx context.Context, m relproto.Manifest, dest string, opt *DownloadOptions) error
+</code></pre>
+<p>把 manifest 描述的安装包下载到 <code>dest</code>。行为：</p>
+<ol>
+<li>先校验 manifest（格式，以及设置了公钥时的签名）。</li>
+<li>如果 <code>dest</code> 已经存在且大小、SHA-256 都与 manifest 一致，<strong>什么也不做</strong>直接成功（会调一次 <code>Progress(size, size)</code>）。</li>
+<li>下载到 <code>dest + &quot;.part&quot;</code>。若上次中断留下了 <code>.part</code>，用 <code>Range</code> + <code>If-Range: &quot;&lt;sha256&gt;&quot;</code> <strong>续传</strong>；如果这期间服务端文件换了，会从头下载，不会把两个不同的构建拼在一起。</li>
+<li>下载完成后检查大小和 SHA-256；通过才 <code>rename</code> 到 <code>dest</code>。因此 <code>dest</code> 要么不存在/是旧文件，要么是完整且已校验的新包，<strong>不会出现半个文件</strong>。</li>
+<li>校验失败：删除 <code>.part</code>，返回 <code>relclient.ErrChecksum</code>（可用 <code>errors.Is</code> 判断）。</li>
+</ol>
+<p><code>DownloadOptions</code>（可传 <code>nil</code>）：</p>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Progress func(done, total int64)</code></td>
+<td>每收到一块数据回调一次：磁盘上已有的字节数和总大小。续传时 <code>done</code> 从非 0 开始。回调里不要做耗时操作。</td>
+</tr>
+<tr>
+<td><code>Retries int</code></td>
+<td>遇到网络错误、5xx、429 时，从断点自动重试的次数。<code>0</code> 表示默认 3 次，负数表示不重试。</td>
+</tr>
+<tr>
+<td><code>RetryWait time.Duration</code></td>
+<td>第一次重试前的等待，之后每次翻倍，默认 1 秒。</td>
+</tr>
+</tbody>
+</table>
+<p>注意：</p>
+<ul>
+<li>4xx（例如包已被撤回返回的 404）不会重试，直接返回错误。</li>
+<li><code>dest</code> 所在目录必须已存在且可写，SDK 不会帮你创建目录。</li>
+<li>不要对同一个 <code>dest</code> 并发调用 <code>Download</code>。</li>
+<li><code>.part</code> 在失败后会保留，下一次调用自动续传；想放弃就自己删掉它。</li>
+<li>可以随时用 <code>ctx</code> 取消，取消后 <code>.part</code> 保留。</li>
+</ul>
+<pre><code class="language-go">err := c.Download(ctx, *u.Manifest, filepath.Join(os.TempDir(), &quot;update.zip&quot;), &amp;relclient.DownloadOptions{
+	Progress: func(done, total int64) { bar.Set(float64(done) / float64(total)) },
+})
+switch {
+case errors.Is(err, relclient.ErrChecksum):
+	// 包与签名清单不符，已丢弃；可以提示「下载文件损坏」，也可以重新 Check 后重试
+case err != nil:
+	// 网络问题等；.part 保留，稍后重试会续传
+}
+</code></pre>
+<hr>
+<h2 id="7-等待新版本-watch--watchloop">7. 等待新版本 <code>Watch</code> / <code>WatchLoop</code></h2>
+<p>长轮询：服务端把请求挂住，<strong>一发布新版本就立刻返回</strong>，不需要客户端定时轮询。适合常驻后台的程序（托盘应用、常驻服务）。</p>
+<pre><code class="language-go">func (c *Client) Watch(ctx context.Context, t Target, have int64, wait time.Duration) (*relproto.CheckResult, error)
+</code></pre>
+<ul>
+<li>有比 <code>have</code> 更新的版本：立即返回（已验签，字段同 <code>Check</code>）。</li>
+<li>等满 <code>wait</code>（最长 50 秒，<code>0</code> 表示取最大值）仍没有：返回 <code>nil, nil</code>，请再调用一次。每次返回后服务端不保留连接。</li>
+<li>渠道上还没有发布过任何版本时，不报错，继续等；应用不存在则返回 <code>not_found</code>。</li>
+<li>服务端同时最多挂 64 个等待者，超出返回 <code>unavailable</code>（<code>WatchLoop</code> 会自动退避重试）。</li>
+</ul>
+<pre><code class="language-go">func (c *Client) WatchLoop(ctx context.Context, t Target, have int64, fn func(*relproto.CheckResult) error) error
+</code></pre>
+<p>循环调用 <code>Watch</code>，每出现一个更新的版本就调一次 <code>fn</code>，然后把基准版本推进到该版本继续等。</p>
+<ul>
+<li>网络错误、<code>unavailable</code>：按 <code>WithRetryPause</code> 退避后自动重试。</li>
+<li>协议错误（应用不存在、验签失败等）：结束循环并返回该错误。</li>
+<li><code>fn</code> 返回非 nil 错误：结束循环并原样返回这个错误。</li>
+<li><code>ctx</code> 取消：返回 <code>ctx.Err()</code>。</li>
+</ul>
+<pre><code class="language-go">ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+defer stop()
+
+err := c.WatchLoop(ctx, relclient.Target{App: &quot;nightdesk&quot;, Platform: &quot;win-x64&quot;}, installed,
+	func(u *relproto.CheckResult) error {
+		notifyUser(u.Manifest.VersionName, u.Mandatory) // 弹出「有新版本」
+		return nil                                       // 继续等下一个；返回错误则退出循环
+	})
+</code></pre>
+<p>只想等一次的写法（例子里用一个哨兵错误跳出循环）见 <code>examples/selfupdate</code> 的 <code>nextRelease</code>。</p>
+<blockquote>
+<p>反向代理的空闲超时通常是 60 秒，所以服务端把等待上限定为 50 秒，<code>WatchLoop</code> 每次请求 45 秒。</p>
+</blockquote>
+<hr>
+<h2 id="8-查询">8. 查询</h2>
+<pre><code class="language-go">func (c *Client) Info(ctx) (relproto.Info, error)                  // 服务名、API 版本、公钥列表
+func (c *Client) Latest(ctx, t Target) (*relproto.Manifest, error) // 渠道当前版本的已验签清单（不计入「检查」统计）
+func (c *Client) Apps(ctx) ([]relproto.App, error)                 // 所有应用及各平台各渠道的当前版本
+func (c *Client) App(ctx, id string) (relproto.App, error)
+func (c *Client) Releases(ctx, app, platform string, limit int, before int64, includeYanked bool) (list []relproto.Release, next int64, err error)
+</code></pre>
+<p><code>Releases</code> 按 versionCode 倒序分页，<code>next != 0</code> 时把它作为下一页的 <code>before</code>：</p>
+<pre><code class="language-go">var before int64
+for {
+	list, next, err := c.Releases(ctx, &quot;nightdesk&quot;, &quot;android&quot;, 50, before, false)
+	if err != nil {
+		return err
+	}
+	for _, r := range list {
+		fmt.Println(r.VersionCode, r.VersionName, r.Size)
+	}
+	if next == 0 {
+		break
+	}
+	before = next
+}
+</code></pre>
+<blockquote>
+<p><code>Info</code> 返回的公钥只取决于网络连接是否可信，不能用来代替内置的固定公钥。</p>
+</blockquote>
+<hr>
+<h2 id="9-发布-publish">9. 发布 <code>Publish</code></h2>
+<p>需要 token：管理员 token，或者限定到该应用的 token（<code>relhub token create -app nightdesk</code>，CI 推荐用后者）。</p>
+<pre><code class="language-go">func (c *Client) Publish(ctx context.Context, req PublishRequest) (*relproto.PublishResult, error)
+</code></pre>
+<pre><code class="language-go">c, _ := relclient.New(baseURL, relclient.WithToken(os.Getenv(&quot;RELHUB_TOKEN&quot;)))
+res, err := c.Publish(ctx, relclient.PublishRequest{
+	App:         &quot;nightdesk&quot;,
+	Platform:    &quot;android&quot;,
+	VersionCode: 11,
+	VersionName: &quot;1.4.0&quot;,
+	Notes:       &quot;修复鼠标问题&quot;,
+	Path:        &quot;app-release.apk&quot;,
+	Progress:    func(sent int64) { fmt.Printf(&quot;\r已上传 %d 字节&quot;, sent) },
+})
+</code></pre>
+<p><code>PublishRequest</code> 字段：</p>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>App</code>、<code>Platform</code></td>
+<td>必填。应用必须已创建（<code>relhub app create</code>）。</td>
+</tr>
+<tr>
+<td><code>VersionCode</code></td>
+<td>必填，必须<strong>大于</strong>该 platform 上已有的最大 versionCode，否则 <code>conflict</code>（即使不上线到任何渠道也一样）。</td>
+</tr>
+<tr>
+<td><code>VersionName</code></td>
+<td>必填，展示用，如 <code>1.4.0</code>。</td>
+</tr>
+<tr>
+<td><code>Notes</code></td>
+<td>更新说明，最长 8192 字节。</td>
+</tr>
+<tr>
+<td><code>Channel</code></td>
+<td>发布到哪个渠道，空表示 <code>stable</code>。渠道不存在会自动创建。</td>
+</tr>
+<tr>
+<td><code>NoChannel</code></td>
+<td><code>true</code>：只上传，不上线到任何渠道（之后用 <code>Promote</code> 上线）。</td>
+</tr>
+<tr>
+<td><code>MinVersionCode</code></td>
+<td>大于 0：同时把渠道的强制更新下限设为该值（低于它的客户端必须更新）。必须不大于本次的 <code>VersionCode</code>。</td>
+</tr>
+<tr>
+<td><code>Force</code></td>
+<td><code>true</code>：把本次发布设为下限，等价于 <code>MinVersionCode = VersionCode</code>。</td>
+</tr>
+<tr>
+<td><code>Path</code></td>
+<td>安装包路径。SDK 先算 SHA-256 并随请求发送，服务端收完后核对，不一致则拒绝。</td>
+</tr>
+<tr>
+<td><code>File</code> + <code>FileName</code></td>
+<td>不是磁盘文件时的替代（例如内存流、管道）。没有 <code>FileName</code> 时记为 <code>package.bin</code>。</td>
+</tr>
+<tr>
+<td><code>StoredName</code></td>
+<td>在服务端保存和下载时使用的文件名，默认就是上传的文件名。需匹配 <code>^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$</code>。</td>
+</tr>
+<tr>
+<td><code>SHA256</code></td>
+<td>期望的摘要（小写十六进制）；用 <code>Path</code> 时留空即可自动计算。</td>
+</tr>
+<tr>
+<td><code>Progress</code></td>
+<td>已发送的字节数回调。</td>
+</tr>
+<tr>
+<td><code>SkipPreflight</code></td>
+<td>关闭上传前的预检（见下）。</td>
+</tr>
+</tbody>
+</table>
+<p>行为：</p>
+<ul>
+<li><strong>流式上传</strong>，包不会整个读进内存，几个 GB 也行（受服务端 <code>-max-size</code> 限制，本机默认 2 GiB，超了返回 <code>too_large</code>）。</li>
+<li><strong>预检</strong>：上传前先做几个很小的请求（确认 token 能操作该应用、versionCode 是否已被占用），把「token 错、应用不存在、版本号没递增」这类问题在传输前就报出来，而不是传到一半被服务端掐断变成含糊的「连接被重置」。同时请求头带 <code>Expect: 100-continue</code>。</li>
+<li>返回的 <code>res.Release</code> 是入库的记录，<code>res.Manifest</code> 是已签名清单（<code>NoChannel</code> 时为 <code>nil</code>）；设置了公钥时会验签。</li>
+<li>发布是原子的：上传先写入临时目录，完整、校验通过才出现；失败不会留下半成品。</li>
+<li>已发布的 release 不可修改。发错了：<code>Yank</code> 撤回，再发一个更高 versionCode 的修复版。</li>
+</ul>
+<p>其他例子：</p>
+<pre><code class="language-go">// 灰度：先发 beta，验证后再把 stable 指过去（只移动指针，不复制文件）
+c.Publish(ctx, relclient.PublishRequest{App: &quot;nightdesk&quot;, Platform: &quot;win-x64&quot;,
+	VersionCode: 10700, VersionName: &quot;1.7.0-rc1&quot;, Channel: &quot;beta&quot;, Path: &quot;nightdesk.zip&quot;})
+m, err := c.Promote(ctx, relproto.PromoteParams{App: &quot;nightdesk&quot;, Platform: &quot;win-x64&quot;,
+	Channel: &quot;stable&quot;, VersionCode: 10700})
+
+// 强制更新：低于 10700 的客户端都必须升级
+c.Publish(ctx, relclient.PublishRequest{App: &quot;nightdesk&quot;, Platform: &quot;win-x64&quot;,
+	VersionCode: 10700, VersionName: &quot;1.7.0&quot;, Path: &quot;nightdesk.zip&quot;, Force: true})
+</code></pre>
+<hr>
+<h2 id="10-管理接口">10. 管理接口</h2>
+<table>
+<thead>
+<tr>
+<th>方法</th>
+<th>作用</th>
+<th>需要的 token</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>CreateApp(ctx, relproto.CreateAppParams{ID, Name, Description})</code></td>
+<td>创建应用</td>
+<td>管理员</td>
+</tr>
+<tr>
+<td><code>UpdateApp(ctx, relproto.UpdateAppParams{App, Name *string, Description *string})</code></td>
+<td>改名称/描述（nil 字段不变）</td>
+<td>管理员</td>
+</tr>
+<tr>
+<td><code>Promote(ctx, relproto.PromoteParams{App, Platform, Channel, VersionCode, MinVersionCode *int64, Force})</code></td>
+<td>让渠道指向某个已有 release；指向更低的版本即为回退。若下限高于新版本会被自动降到新版本</td>
+<td>应用或管理员</td>
+</tr>
+<tr>
+<td><code>SetMin(ctx, relproto.SetMinParams{App, Platform, Channel, MinVersionCode})</code></td>
+<td>修改强制更新下限（0 表示取消）</td>
+<td>应用或管理员</td>
+</tr>
+<tr>
+<td><code>Yank(ctx, relproto.YankParams{App, Platform, VersionCode, Reason})</code></td>
+<td>撤回 release：之后不能被渠道提供，也不能下载。若某渠道正在提供它，返回 <code>conflict</code>，需先 <code>Promote</code> 到别的版本</td>
+<td>应用或管理员</td>
+</tr>
+<tr>
+<td><code>Unyank(ctx, relproto.YankParams{...})</code></td>
+<td>恢复被撤回的 release</td>
+<td>应用或管理员</td>
+</tr>
+<tr>
+<td><code>Stats(ctx, app string)</code></td>
+<td>下载次数、各已安装版本的检查次数；<code>app</code> 为空表示所有应用</td>
+<td>带 <code>app</code> 时为应用或管理员；不带为管理员</td>
+</tr>
+<tr>
+<td><code>CreateToken(ctx, relproto.CreateTokenParams{Name, Apps []string, Admin bool})</code></td>
+<td>签发 token，明文只在返回值里出现一次</td>
+<td>管理员</td>
+</tr>
+<tr>
+<td><code>Tokens(ctx)</code> / <code>RevokeToken(ctx, id)</code></td>
+<td>列出 / 吊销 token</td>
+<td>管理员</td>
+</tr>
+</tbody>
+</table>
+<p>回滚的完整例子（线上 10700 有严重问题，退回 10601 并撤回 10700）：</p>
+<pre><code class="language-go">if _, err := c.Promote(ctx, relproto.PromoteParams{App: &quot;nightdesk&quot;, Platform: &quot;win-x64&quot;, Channel: &quot;stable&quot;, VersionCode: 10601}); err != nil {
+	return err
+}
+_, err := c.Yank(ctx, relproto.YankParams{App: &quot;nightdesk&quot;, Platform: &quot;win-x64&quot;, VersionCode: 10700, Reason: &quot;启动崩溃&quot;})
+</code></pre>
+<blockquote>
+<p>已经升级到 10700 的客户端不会被降级：回滚只影响「之后检查更新」的客户端。要让这些客户端换到修复版，需要发布一个 versionCode 更高的新版本。</p>
+</blockquote>
+<hr>
+<h2 id="11-json-rpc-call">11. JSON-RPC <code>Call</code></h2>
+<p>REST 能做的操作，JSON-RPC（<code>POST /v1/rpc</code>）都能做。<code>Call</code> 是通用入口：</p>
+<pre><code class="language-go">func (c *Client) Call(ctx context.Context, method string, params, result any) error
+</code></pre>
+<pre><code class="language-go">var res relproto.CheckResult
+err := c.Call(ctx, &quot;update.check&quot;, relproto.CheckParams{App: &quot;nightdesk&quot;, Platform: &quot;android&quot;, VersionCode: 8}, &amp;res)
+
+// 列出所有方法、鉴权级别和参数类型
+var methods []relproto.MethodInfo
+err = c.Call(ctx, &quot;rpc.discover&quot;, nil, &amp;methods)
+</code></pre>
+<ul>
+<li>失败时返回 <code>*relproto.Error</code>，<code>Code</code> 与 REST 一致（来自 JSON-RPC 的 <code>error.data.code</code>）。</li>
+<li><code>params</code> 必须是 JSON 对象（struct 或 map）；没有参数传 <code>nil</code>。</li>
+<li><strong><code>Call</code> 返回的是服务端原话，不验签、不重算 <code>UpdateAvailable</code>。</strong> 更新流程请用 <code>Check</code> / <code>Watch</code> / <code>Latest</code> / <code>Download</code>。</li>
+<li>一次只发一个调用；批量和 notification 请直接 POST（见 <a href="docs/REST-API#json-rpc">REST-API</a>）。</li>
+<li>不能用来上传安装包：RPC 请求体上限 1 MiB，包只能走 <code>Publish</code>（REST）。</li>
+</ul>
+<hr>
+<h2 id="12-错误处理">12. 错误处理</h2>
+<p>SDK 返回的服务端错误都是 <code>*relproto.Error{Code, Message}</code>；<code>error.Error()</code> 形如 <code>conflict: versionCode 11 is not higher than the published 11</code>。</p>
+<pre><code class="language-go">var apiErr *relproto.Error
+if errors.As(err, &amp;apiErr) {
+	switch apiErr.Code {
+	case relproto.CodeNotFound:      // 应用、平台、渠道或版本不存在；还没有发布
+	case relproto.CodeUnauthorized:  // 没带 token 或 token 无效
+	case relproto.CodeForbidden:     // token 无权操作这个应用 / 需要管理员
+	case relproto.CodeConflict:      // versionCode 没递增；撤回了仍被渠道提供的版本
+	case relproto.CodeTooLarge:      // 超过服务端 -max-size
+	case relproto.CodeUnavailable:   // 等待者过多、包文件缺失、反向代理 502/503/504
+	case relproto.CodeInvalid:       // 参数不合法；验签失败也是这个 code
+	}
+}
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>code</th>
+<th>HTTP</th>
+<th>常见原因</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>invalid_argument</code></td>
+<td>400</td>
+<td>参数不合法；签名不是来自受信任的公钥；manifest 不是你请求的 app/platform/channel</td>
+</tr>
+<tr>
+<td><code>unauthorized</code></td>
+<td>401</td>
+<td>缺少或无效的 token</td>
+</tr>
+<tr>
+<td><code>forbidden</code></td>
+<td>403</td>
+<td>token 不能操作这个应用，或该操作需要管理员</td>
+</tr>
+<tr>
+<td><code>app_delisted</code></td>
+<td>403</td>
+<td>应用已被管理员下架；匿名的检查、下载都会被拒（按字符串 <code>&quot;app_delisted&quot;</code> 判断，见 <a href="docs/Errors">错误码</a>）</td>
+</tr>
+<tr>
+<td><code>not_found</code></td>
+<td>404</td>
+<td>应用/平台/渠道/版本不存在，或还没发布</td>
+</tr>
+<tr>
+<td><code>conflict</code></td>
+<td>409</td>
+<td>versionCode 没有比已发布的更大；撤回仍在被渠道提供的版本</td>
+</tr>
+<tr>
+<td><code>too_large</code></td>
+<td>413</td>
+<td>安装包超过服务端限制</td>
+</tr>
+<tr>
+<td><code>unavailable</code></td>
+<td>503</td>
+<td>太多客户端在等待；服务端暂时不可用（含代理返回的 502/504）</td>
+</tr>
+<tr>
+<td><code>internal</code></td>
+<td>500</td>
+<td>服务端错误</td>
+</tr>
+</tbody>
+</table>
+<p>其他你可能遇到的错误：</p>
+<ul>
+<li><code>relclient.ErrChecksum</code>：下载的包与 manifest 的大小/SHA-256 不符（<code>errors.Is</code> 判断）。</li>
+<li><code>context.Canceled</code> / <code>context.DeadlineExceeded</code>：你自己的 <code>ctx</code> 结束了。</li>
+<li>网络错误（<code>*url.Error</code>、<code>net.Error</code>、<code>io.ErrUnexpectedEOF</code>）：<code>Download</code> 和 <code>WatchLoop</code> 会自动重试，<code>Check</code> 等单次调用不会，由你决定是否重试。</li>
+</ul>
+<p>注意：<code>relproto.AsError(nil)</code> 返回 <code>nil</code>，不要直接写 <code>relproto.AsError(err).Code</code>，先判断 <code>err != nil</code>，或者像上面那样用 <code>errors.As</code>。</p>
+<hr>
+<h2 id="13-集成方案">13. 集成方案</h2>
+<h3 id="131-windows-桌面应用go">13.1 Windows 桌面应用（Go）</h3>
+<p>推荐流程：启动后在后台常驻 <code>WatchLoop</code>（或每隔数小时 <code>Check</code> 一次）；有更新时下载到临时目录，用户确认（强制更新则直接）后替换并重启。下面是片段，<code>pinnedKey</code>、<code>releaseURL</code>、<code>versionName</code>、<code>offerRestart</code> 是你的应用自己的常量和函数：</p>
+<pre><code class="language-go">func startUpdater(ctx context.Context, installed int64) {
+	keys, _ := relclient.ParseTrustedKeys(pinnedKey)
+	c, _ := relclient.New(releaseURL, relclient.WithTrustedKeys(keys...), relclient.WithUserAgent(&quot;nightdesk/&quot;+versionName))
+	t := relclient.Target{App: &quot;nightdesk&quot;, Platform: &quot;win-x64&quot;}
+
+	go func() {
+		err := c.WatchLoop(ctx, t, installed, func(u *relproto.CheckResult) error {
+			zip := filepath.Join(os.TempDir(), u.Manifest.File)
+			if err := c.Download(ctx, *u.Manifest, zip, nil); err != nil {
+				return nil // 这次失败，保留 .part，下一个版本或重启后再试
+			}
+			offerRestart(zip, u.Manifest.VersionName, u.Mandatory)
+			return nil
+		})
+		log.Printf(&quot;updater stopped: %v&quot;, err)
+	}()
+}
+</code></pre>
+<p>替换自身文件的通用做法（<strong>此段为通用做法的示意，未在 Windows 实机验证</strong>）：运行中的 <code>app.exe</code> 不能被删除或覆盖，但可以被改名。所以先把正在运行的 <code>app.exe</code> 改名为 <code>app.exe.old</code>，把新版本的文件放到位，再启动新进程并退出旧进程；下次启动时清理 <code>*.old</code>。下载到的 zip 应先解压到临时目录并整体就位，避免半更新。</p>
+<h3 id="132-强制更新的界面处理">13.2 强制更新的界面处理</h3>
+<p><code>u.Mandatory == true</code> 时：</p>
+<ol>
+<li>展示「必须更新」界面，不允许进入主功能。</li>
+<li>下载失败不要让用户困在无出口的界面：显示重试按钮和错误原因，<code>Download</code> 会自动续传。</li>
+<li>离线时 <code>Check</code> 会失败，此时是否放行由你的产品决定。SDK 无法知道「这个客户端是否已经过期」，因为强制更新信息只来自服务端。</li>
+</ol>
+<h3 id="133-android">13.3 Android</h3>
+<ul>
+<li><strong>Go 核心（gomobile/静态库）的应用</strong>：直接用 <code>relclient</code>，SDK 已验证可为 <code>android/arm64</code> 交叉编译（<code>CGO_ENABLED=0</code>）。把下载好的 APK 交给 Kotlin 层，用 <code>PackageInstaller</code> 安装。</li>
+<li><strong>纯 Kotlin 应用</strong>：按 <a href="docs/REST-API">REST-API</a> 的协议实现：<code>GET v1/apps/{app}/check</code>、验签（需要一个 Ed25519 实现，使用前在你支持的最低 Android 版本上验证平台是否自带，否则引入库）、带 <code>Range</code> 的下载、校验 SHA-256，再交给 <code>PackageInstaller</code>。</li>
+<li>Android 的 <code>versionCode</code> <strong>必须</strong>等于 APK 里的 <code>versionCode</code>，否则「检查更新」会拿服务端的号和本机的号比出错误的结果。系统安装器还会强制要求新旧 APK 的签名证书一致，这是对服务器之外的另一层保护。</li>
+</ul>
+<h3 id="134-命令行工具--后台服务">13.4 命令行工具 / 后台服务</h3>
+<p>和桌面应用类似。若只是想在脚本里判断，可以直接用 CLI：</p>
+<pre><code class="language-sh">relhub check -url https://release.moonl.cloud -keys &lt;公钥&gt; -app nightdesk -platform linux-arm64 -code 10601
+echo $?    # 0 已是最新，10 有可选更新，20 有强制更新
+relhub download -url ... -keys &lt;公钥&gt; -app nightdesk -platform linux-arm64 -out nightdesk.tar.gz
+</code></pre>
+<h3 id="135-ci-自动发布">13.5 CI 自动发布</h3>
+<pre><code class="language-go">// ci-publish：在流水线最后一步运行
+c, _ := relclient.New(os.Getenv(&quot;RELHUB_URL&quot;), relclient.WithToken(os.Getenv(&quot;RELHUB_TOKEN&quot;)))
+res, err := c.Publish(ctx, relclient.PublishRequest{
+	App: &quot;nightdesk&quot;, Platform: &quot;win-x64&quot;,
+	VersionCode: buildNumber, VersionName: version, Notes: changelog, Path: &quot;dist/nightdesk.zip&quot;,
+})
+</code></pre>
+<p>给 CI 单独签发只能操作该应用的 token（<code>relhub token create -name ci -app nightdesk</code>），不要把管理员 token 放进 CI。不想写 Go 的话，一条 curl 同样可以发布，见 <a href="docs/Publish-CI">CI 自动发布</a>。</p>
+<hr>
+<h2 id="14-测试你的集成">14. 测试你的集成</h2>
+<p>不要对线上实例做测试发布：发布不可修改，versionCode 也只能递增，测试数据删不掉。用一个一次性的本地实例，数据放在临时目录，端口选一个空闲的回环端口：</p>
+<pre><code class="language-sh">W=$(mktemp -d); PORT=18999
+relhub serve -addr 127.0.0.1:$PORT -data $W/data &amp;   # 临时实例有自己的密钥，和线上实例互不相干
+export RELHUB_URL=http://127.0.0.1:$PORT RELHUB_DATA=$W/data
+KEY=$(relhub keys | awk 'NR==2{print $3}')            # 这个临时实例的公钥
+
+relhub app create -id demo -name Demo
+relhub publish -app demo -platform win-x64 -file demo-1.0.0.zip -version 1.0.0
+relhub publish -app demo -platform win-x64 -file demo-1.1.0.zip -version 1.1.0
+# 让你的应用指向 $RELHUB_URL，并把 $KEY 作为固定公钥，就能完整走一遍检查 → 下载 → 验证。
+# 也可以直接试参考实现：
+go run ./examples/selfupdate -url $RELHUB_URL -keys $KEY -app demo -platform win-x64 -code 10000 -out $W/u.zip
+
+kill %1; rm -rf $W
+</code></pre>
+<p>仓库自带的测试同样可以参考：</p>
+<ul>
+<li><code>pkg/relclient/client_test.go</code>：用 <code>httptest</code> 起真实的服务端处理器，覆盖检查、续传、验签失败、watch、发布。</li>
+<li><code>scripts/e2e.sh</code>：用真实二进制、临时目录、随机回环端口，把「建应用 → 发布 → 检查 → 下载 → watch → 渠道 → 撤回 → 鉴权」整条链路跑一遍。</li>
+</ul>
+<hr>
+<h2 id="15-排障">15. 排障</h2>
+<table>
+<thead>
+<tr>
+<th>现象</th>
+<th>原因与处理</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>invalid_argument: signature is not from a trusted release key</code></td>
+<td>内置的公钥与服务端当前/历史密钥都对不上。确认用的是 <code>relhub keys</code> 里的公钥；若做过密钥轮换，应用里要同时带新旧公钥（见 docs/OPERATIONS.md）。</td>
+</tr>
+<tr>
+<td><code>not_found</code></td>
+<td>应用 id、platform 或 channel 拼写不对；或还没发布过。用 <code>relhub list -app &lt;id&gt;</code> 看实际有什么。</td>
+</tr>
+<tr>
+<td>所有请求都 <code>not_found</code>，连 <code>Info</code> 都失败</td>
+<td><code>baseURL</code> 写错了。应是 <code>https://release.moonl.cloud</code>，末尾不要带 <code>/v1</code>；服务挂在反向代理的子路径下时要带上那段前缀。</td>
+</tr>
+<tr>
+<td><code>conflict: versionCode N is not higher than the published M</code></td>
+<td>发布时 versionCode 必须大于该平台已有的最大值（包括已撤回的）。</td>
+</tr>
+<tr>
+<td>发布时 <code>unauthorized</code> / <code>forbidden</code></td>
+<td>token 缺失、已吊销，或是限定了别的应用的 token。</td>
+</tr>
+<tr>
+<td>发布大文件失败，提示 <code>too_large</code></td>
+<td>超过服务端 <code>-max-size</code>（本机默认 2G）。需要调大 <code>~/.config/release-publish/env</code> 里的 <code>RELHUB_MAX_SIZE</code> 后重启服务。</td>
+</tr>
+<tr>
+<td><code>Download</code> 报 <code>ErrChecksum</code></td>
+<td>包与签名清单不符，可能是传输损坏或服务端文件被动过；<code>relhub verify</code> 可在服务端离线检查数据目录。</td>
+</tr>
+<tr>
+<td><code>unavailable</code></td>
+<td>等待者超过 64、反向代理 502/503/504，或服务暂时不可用。<code>WatchLoop</code> 会自动退避重试。</td>
+</tr>
+<tr>
+<td><code>Check</code> 在浏览器能通，在应用里很慢/超时</td>
+<td>不要给 <code>http.Client</code> 设置 <code>Timeout</code>（会掐断下载和长轮询）；用 <code>context.WithTimeout</code> 控制单次调用。</td>
+</tr>
+<tr>
+<td>更新提示反复出现</td>
+<td>传给 <code>Check</code> 的 <code>have</code> 不是当前真实安装版本的 versionCode（例如写死了常量）。</td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2 id="16-api-速查">16. API 速查</h2>
+<pre><code class="language-go">// 创建
+func New(baseURL string, opts ...Option) (*Client, error)
+func ParseTrustedKeys(b64 ...string) ([]ed25519.PublicKey, error)
+func WithTrustedKeys(keys ...ed25519.PublicKey) Option
+func WithToken(token string) Option
+func WithHTTPClient(h *http.Client) Option
+func WithUserAgent(ua string) Option
+func WithRetryPause(initial, max time.Duration) Option
+func (c *Client) BaseURL() string
+
+type Target struct{ App, Platform, Channel string } // Channel 为空即 stable
+
+// 读（无需 token）
+func (c *Client) Info(ctx) (relproto.Info, error)
+func (c *Client) Check(ctx, t Target, have int64) (*relproto.CheckResult, error)
+func (c *Client) Watch(ctx, t Target, have int64, wait time.Duration) (*relproto.CheckResult, error) // 超时返回 nil, nil
+func (c *Client) WatchLoop(ctx, t Target, have int64, fn func(*relproto.CheckResult) error) error
+func (c *Client) Latest(ctx, t Target) (*relproto.Manifest, error)
+func (c *Client) Apps(ctx) ([]relproto.App, error)
+func (c *Client) App(ctx, id string) (relproto.App, error)
+func (c *Client) Releases(ctx, app, platform string, limit int, before int64, includeYanked bool) ([]relproto.Release, int64, error)
+func (c *Client) Download(ctx, m relproto.Manifest, dest string, opt *DownloadOptions) error
+
+// 写（需要 token）
+func (c *Client) Publish(ctx, req PublishRequest) (*relproto.PublishResult, error)
+func (c *Client) CreateApp / UpdateApp / Promote / SetMin / Yank / Unyank / Stats
+func (c *Client) CreateToken / Tokens / RevokeToken
+
+// 通用
+func (c *Client) Call(ctx, method string, params, result any) error
+
+var ErrChecksum error
+</code></pre>
+<p><code>relproto</code> 常用：</p>
+<pre><code class="language-go">relproto.DefaultChannel                     // &quot;stable&quot;
+relproto.VersionCodeFromName(&quot;1.6.1&quot;)       // 10601 = major*10000 + minor*100 + patch
+relproto.ValidAppID / ValidPlatform / ValidChannel
+(*relproto.Manifest).Verify(keys) / Mandatory(have) / DownloadPath()
+relproto.Error / AsError / CodeNotFound ... // 见第 12 节
+</code></pre>
+<p>可运行、已通过编译检查的示例见 <code>pkg/relclient/example_test.go</code>（<code>go doc relhub/pkg/relclient</code> 或 <code>go test -run Example ./pkg/relclient</code>）以及 <code>examples/selfupdate</code>。</p>

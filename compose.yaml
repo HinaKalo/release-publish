@@ -1,0 +1,34 @@
+# moon deployment (HinaKalo/moon-infra). Pushing to main builds the image on a
+# GitHub runner and moon-deployd runs it here. Provided by the deploy:
+# IMAGE, APP_PORT, APP_NAME, APP_DOMAIN, APP_URL.
+x-moon:
+  # https://release-publish.moonl.cloud; the public name release.moonl.cloud is
+  # routed to the same port by the host's Caddyfile (see docs/OPERATIONS.md).
+  upstream: 127.0.0.1:${APP_PORT}
+
+services:
+  app:
+    image: ${IMAGE}
+    # distroless "nonroot"; the data directory belongs to this uid
+    user: "65532:65532"
+    ports:
+      - "127.0.0.1:${APP_PORT}:8080"
+    environment:
+      RELHUB_PUBLIC_URL: https://release.moonl.cloud
+      RELHUB_MAX_SIZE: 2G
+    # Private settings (admin password hash, mainland mirror credentials) live
+    # in /srv/apps/release-publish/secrets.env on moon, never in Git.
+    env_file:
+      - path: secrets.env
+        required: false
+    volumes:
+      # keys/, admin.token, apps/, stats.json, tokens.json
+      - ./data:/data
+    mem_limit: 768m
+    stop_grace_period: 15s
+    healthcheck:
+      test: ["CMD", "/relhub", "healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

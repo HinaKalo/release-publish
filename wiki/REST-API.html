@@ -1,0 +1,492 @@
+<h1 id="rest-api-与-json-rpc">REST API 与 JSON-RPC</h1>
+<blockquote>
+<p>本页是协议参考（英文）。中文入门见 <a href="docs/Quick-Start">快速接入</a>，错误码的处理方式见 <a href="docs/Errors">错误码</a>，下架/上架见 <a href="docs/Admin">管理面板</a>。</p>
+</blockquote>
+<p>One server hosts the release packages of all your apps and tells them when a newer build exists. Everything is available as <strong>REST</strong> and as <strong>JSON-RPC 2.0</strong> (same operations, same types), and the <strong>Go SDK</strong> (<code>relhub/pkg/relclient</code>) wraps both.</p>
+<ul>
+<li><a href="docs/REST-API#concepts">Concepts</a></li>
+<li><a href="docs/REST-API#conventions">Conventions</a></li>
+<li><a href="docs/REST-API#how-an-app-updates-itself">How an app updates itself</a></li>
+<li><a href="docs/REST-API#reading-no-token">Reading (no token)</a></li>
+<li><a href="docs/REST-API#writing-token">Writing (token)</a></li>
+<li><a href="docs/REST-API#json-rpc">JSON-RPC</a></li>
+<li><a href="docs/REST-API#the-signed-manifest">The signed manifest</a></li>
+<li><a href="docs/REST-API#integration-examples">Integration examples</a></li>
+</ul>
+<h2 id="concepts">Concepts</h2>
+<table>
+<thead>
+<tr>
+<th>Term</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>app</strong></td>
+<td>Something you ship. Id <code>^[a-z][a-z0-9-]{1,31}$</code>, e.g. <code>nightdesk</code>. Created explicitly.</td>
+</tr>
+<tr>
+<td><strong>platform</strong></td>
+<td>A build target of an app: <code>android</code>, <code>win-x64</code>, <code>linux-arm64</code>, … (<code>^[a-z0-9][a-z0-9_-]{0,23}$</code>, your naming). Each platform has its own version sequence.</td>
+</tr>
+<tr>
+<td><strong>release</strong></td>
+<td>One uploaded package. Identified by <code>(app, platform, versionCode)</code>; the file never changes. <code>versionCode</code> is an integer that must be higher than every earlier one of that platform (409 otherwise). For Android it must equal the APK's <code>versionCode</code>. <code>versionName</code> (&quot;1.6.1&quot;) is for people.</td>
+</tr>
+<tr>
+<td><strong>channel</strong></td>
+<td>What clients on that channel are offered: a pointer to one release plus a <code>minVersionCode</code>. <code>stable</code> is the default; add <code>beta</code>, <code>nightly</code>, … (<code>^[a-z][a-z0-9-]{0,15}$</code>) just by publishing or promoting to them.</td>
+</tr>
+<tr>
+<td><strong>minVersionCode</strong></td>
+<td>Clients running a lower versionCode <strong>must</strong> update (<code>mandatory: true</code>). 0 = none.</td>
+</tr>
+<tr>
+<td><strong>yank</strong></td>
+<td>Withdraws a release: it can no longer be offered or downloaded. A release a channel still offers cannot be yanked.</td>
+</tr>
+<tr>
+<td><strong>manifest</strong></td>
+<td>The signed description of what a channel offers (below).</td>
+</tr>
+</tbody>
+</table>
+<h2 id="conventions">Conventions</h2>
+<ul>
+<li>
+<p>Base URL: the server's address plus whatever path prefix the reverse proxy adds, e.g. <code>https://release.moonl.cloud</code>. All paths below are relative to it.</p>
+</li>
+<li>
+<p>JSON in, JSON out, UTF-8. Times are RFC 3339 UTC.</p>
+</li>
+<li>
+<p><strong>Errors</strong>: HTTP status plus <code>{&quot;error&quot;:{&quot;code&quot;:&quot;…&quot;,&quot;message&quot;:&quot;…&quot;}}</code>.</p>
+<table>
+<thead>
+<tr>
+<th>code</th>
+<th>HTTP</th>
+<th>typical cause</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>invalid_argument</code></td>
+<td>400</td>
+<td>bad id, missing field, bad JSON</td>
+</tr>
+<tr>
+<td><code>unauthorized</code></td>
+<td>401</td>
+<td>no / invalid token (<code>WWW-Authenticate: Bearer</code>)</td>
+</tr>
+<tr>
+<td><code>forbidden</code></td>
+<td>403</td>
+<td>token may not touch this app / needs admin</td>
+</tr>
+<tr>
+<td><code>app_delisted</code></td>
+<td>403</td>
+<td>an admin delisted the app; anonymous reads and downloads of it are refused (see <a href="docs/Admin">Admin</a>)</td>
+</tr>
+<tr>
+<td><code>not_found</code></td>
+<td>404</td>
+<td>unknown app, platform, channel, release; nothing published yet</td>
+</tr>
+<tr>
+<td><code>conflict</code></td>
+<td>409</td>
+<td>versionCode not higher; yanking a release that is still offered</td>
+</tr>
+<tr>
+<td><code>too_large</code></td>
+<td>413</td>
+<td>package over the server limit (default 2 GiB)</td>
+</tr>
+<tr>
+<td><code>unavailable</code></td>
+<td>503</td>
+<td>too many waiting clients; package missing on disk</td>
+</tr>
+<tr>
+<td><code>internal</code></td>
+<td>500</td>
+<td>server bug</td>
+</tr>
+</tbody>
+</table>
+</li>
+<li>
+<p><strong>Auth</strong>: reading is open (the server is meant to sit on a private network behind a reverse proxy). Writing needs <code>Authorization: Bearer &lt;token&gt;</code>: the <strong>admin</strong> token (<code>&lt;data&gt;/admin.token</code>) or an <strong>app-scoped</strong> token from <code>relhub token create -app a,b</code>, which may publish/promote/yank only for its apps. A bad token on a <em>public</em> read is ignored; on a write it is <code>401</code>.</p>
+</li>
+<li>
+<p>Responses are <code>Cache-Control: no-store</code>, except package downloads (below).</p>
+</li>
+</ul>
+<h2 id="how-an-app-updates-itself">How an app updates itself</h2>
+<pre><code>every launch and every few hours (or a long-poll watch):
+  GET v1/apps/{app}/check?platform=P&amp;channel=stable&amp;versionCode=&lt;installed&gt;
+  → verify manifest signature with the pinned public key
+  → updateAvailable?  no  → done
+                      yes → mandatory? block the UI until updated
+  GET {base}/{downloadPath}        (Range-resume if interrupted)
+  → check size and sha256 against the manifest
+  → hand the file to the installer (Android: PackageInstaller / Windows: replace + restart)
+</code></pre>
+<p>Rules that keep this safe:</p>
+<ol>
+<li><strong>Pin the signing public key(s) in the app</strong> (<code>GET v1/info</code> shows them; <code>relhub keys</code>). Fetching the key from the same server at run time protects against nothing.</li>
+<li><strong>Derive the verdict yourself</strong> from the signed manifest (<code>manifest.versionCode &gt; installed</code>, <code>manifest.minVersionCode &gt; installed</code>). The booleans in the response are not signed. The SDK does this.</li>
+<li>Build the download URL from your configured base URL + <code>downloadPath</code>, not from a URL the server sends (<code>downloadUrl</code> exists for humans and scripts).</li>
+<li>Always check <code>size</code> and <code>sha256</code> after the download. On Android the system installer additionally enforces that the APK is signed by the same certificate as the installed app.</li>
+</ol>
+<h2 id="reading-no-token">Reading (no token)</h2>
+<h3 id="get-healthz"><code>GET /healthz</code></h3>
+<p><code>200 ok</code>, or <code>503 degraded</code> plus one line per problem (a package a channel offers is missing or has the wrong size).</p>
+<h3 id="get-"><code>GET /</code></h3>
+<p>HTML page for people: every app × platform × channel with version, size, SHA-256, notes and a download button.</p>
+<h3 id="get-v1info--alias-v1keys"><code>GET /v1/info</code>  (alias <code>/v1/keys</code>)</h3>
+<pre><code class="language-json">{&quot;name&quot;:&quot;release-publish&quot;,&quot;apiVersion&quot;:1,&quot;time&quot;:&quot;2026-10-27T06:00:00Z&quot;,
+ &quot;keys&quot;:[{&quot;keyId&quot;:&quot;fc7d9c7533528770&quot;,&quot;publicKey&quot;:&quot;&lt;base64 Ed25519&gt;&quot;,&quot;active&quot;:true}]}
+</code></pre>
+<p>After a key rotation the retired public keys are listed with <code>active:false</code>.</p>
+<h3 id="get-v1apps-get-v1appsapp"><code>GET /v1/apps</code>, <code>GET /v1/apps/{app}</code></h3>
+<pre><code class="language-json">{&quot;id&quot;:&quot;nightdesk&quot;,&quot;name&quot;:&quot;NightDesk&quot;,&quot;description&quot;:&quot;&quot;,&quot;createdAt&quot;:&quot;…&quot;,&quot;platforms&quot;:[
+  {&quot;platform&quot;:&quot;android&quot;,&quot;channels&quot;:{&quot;stable&quot;:{&quot;versionCode&quot;:10,&quot;versionName&quot;:&quot;1.3.1&quot;,&quot;size&quot;:55076236,
+    &quot;sha256&quot;:&quot;…&quot;,&quot;minVersionCode&quot;:0,&quot;publishedAt&quot;:&quot;…&quot;,&quot;notes&quot;:&quot;…&quot;}}}]}
+</code></pre>
+<h3 id="get-v1appsappcheckplatformchannelstableversioncoden---the-call-apps-make"><code>GET /v1/apps/{app}/check?platform=&amp;channel=stable&amp;versionCode=N</code>  ← the call apps make</h3>
+<p><code>versionCode</code> is the installed build's code (0 if unknown). <code>channel</code> defaults to <code>stable</code>.</p>
+<pre><code class="language-json">{&quot;app&quot;:&quot;nightdesk&quot;,&quot;platform&quot;:&quot;android&quot;,&quot;channel&quot;:&quot;stable&quot;,&quot;currentVersionCode&quot;:8,
+ &quot;updateAvailable&quot;:true,&quot;mandatory&quot;:false,
+ &quot;manifest&quot;:{ …signed, see below… },
+ &quot;downloadPath&quot;:&quot;v1/apps/nightdesk/android/releases/10/download&quot;,
+ &quot;downloadUrl&quot;:&quot;https://…/release/v1/apps/…/download&quot;}
+</code></pre>
+<p><code>downloadUrl</code> is present only if the server was started with <code>-public-url</code>. <code>404</code> if nothing is published on that channel. Each call is counted in the statistics by installed version.</p>
+<h3 id="get-v1appsappwatchplatformchannelversioncodenwaits"><code>GET /v1/apps/{app}/watch?platform=&amp;channel=&amp;versionCode=N&amp;wait=S</code></h3>
+<p>Long poll. Answers at once with the same body as <code>check</code> if a release newer than <code>versionCode</code> is offered; otherwise holds the request for up to <code>wait</code> seconds (default and maximum <strong>50</strong>, below the usual 60 s proxy limit) and answers <strong><code>204</code></strong> if nothing happened. No connection is kept after the answer: call it again. At most 64 requests wait at once (<code>503</code> beyond that).</p>
+<h3 id="get-v1appsappplatformlatestchannelstable"><code>GET /v1/apps/{app}/{platform}/latest?channel=stable</code></h3>
+<p>The signed manifest of the channel's current release.</p>
+<h3 id="get-v1appsappplatformreleaseslimit50beforenincludeyanked1"><code>GET /v1/apps/{app}/{platform}/releases?limit=50&amp;before=N&amp;includeYanked=1</code></h3>
+<p><code>{&quot;releases&quot;:[Release…],&quot;next&quot;:N}</code> newest first. Pass <code>next</code> as <code>before</code> for the next page (0 = end). <code>Release</code> = <code>{app,platform,versionCode,versionName,file,size,sha256,notes,publishedAt,yanked?,yankReason?}</code>.</p>
+<h3 id="get-v1appsappplatformreleasesversioncode"><code>GET /v1/apps/{app}/{platform}/releases/{versionCode}</code></h3>
+<p>One <code>Release</code>.</p>
+<h3 id="downloads">Downloads</h3>
+<table>
+<thead>
+<tr>
+<th>URL</th>
+<th>Cache-Control</th>
+<th>Use</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>GET /v1/apps/{app}/{platform}/releases/{code}/download</code></td>
+<td><code>public, max-age=31536000, immutable</code></td>
+<td>version-pinned; what apps use</td>
+</tr>
+<tr>
+<td><code>GET /v1/apps/{app}/{platform}/latest/download?channel=</code></td>
+<td><code>no-cache</code></td>
+<td>stable link for humans/scripts; follows the channel</td>
+</tr>
+</tbody>
+</table>
+<p>Both support <code>HEAD</code>, <code>Range</code> and <code>If-Range</code>, and send <code>ETag: &quot;&lt;sha256&gt;&quot;</code>, <code>X-Content-SHA256</code>, <code>Content-Disposition: attachment; filename=&quot;…&quot;</code>. Resuming with <code>If-Range: &quot;&lt;sha256&gt;&quot;</code> restarts from zero instead of splicing two different builds if the file changed. A download that starts at byte 0 (not a resume, not a <code>304</code>) counts in the statistics. Withdrawn releases answer <code>404</code>.</p>
+<h2 id="writing-token">Writing (token)</h2>
+<h3 id="apps-admin">Apps (admin)</h3>
+<table>
+<thead>
+<tr>
+<th></th>
+<th></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>POST /v1/apps</code> <code>{&quot;id&quot;,&quot;name&quot;,&quot;description&quot;}</code></td>
+<td>→ <code>201</code> App</td>
+</tr>
+<tr>
+<td><code>PATCH /v1/apps/{app}</code> <code>{&quot;name&quot;?,&quot;description&quot;?}</code></td>
+<td>→ App</td>
+</tr>
+<tr>
+<td><code>POST /v1/apps/{app}/delist</code></td>
+<td>hide the app from the public list; anonymous app/check/watch/latest/release/download calls get <code>403 app_delisted</code></td>
+</tr>
+<tr>
+<td><code>POST /v1/apps/{app}/relist</code></td>
+<td>undo <code>delist</code></td>
+</tr>
+</tbody>
+</table>
+<p>A delisted app stays fully visible to the admin token and to tokens scoped to it, which can still publish, promote and yank. Details: <a href="docs/Admin">Admin</a>.</p>
+<h3 id="publish">Publish</h3>
+<p><code>POST /v1/apps/{app}/{platform}/releases</code>, <code>multipart/form-data</code>. <strong>Fields first, <code>file</code> last</strong> (a versionCode that is too low is refused before the package is transferred):</p>
+<table>
+<thead>
+<tr>
+<th>field</th>
+<th></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>versionCode</code></td>
+<td>required integer, higher than every earlier one on this platform</td>
+</tr>
+<tr>
+<td><code>versionName</code></td>
+<td>required</td>
+</tr>
+<tr>
+<td><code>notes</code></td>
+<td>optional, ≤ 8192 bytes</td>
+</tr>
+<tr>
+<td><code>channel</code></td>
+<td>optional, default <code>stable</code>; an <strong>empty</strong> value uploads without offering the release anywhere</td>
+</tr>
+<tr>
+<td><code>minVersionCode</code></td>
+<td>optional: set the channel's minimum</td>
+</tr>
+<tr>
+<td><code>force</code></td>
+<td><code>true</code> makes this release the minimum (every older app must update)</td>
+</tr>
+<tr>
+<td><code>sha256</code></td>
+<td>optional expected digest; the upload is rejected on mismatch</td>
+</tr>
+<tr>
+<td><code>fileName</code></td>
+<td>optional name to store/download under (default: the uploaded name, path stripped)</td>
+</tr>
+<tr>
+<td><code>file</code></td>
+<td>the package</td>
+</tr>
+</tbody>
+</table>
+<pre><code class="language-sh">curl -fsS -X POST &quot;$BASE/v1/apps/nightdesk/android/releases&quot; \
+  -H &quot;Authorization: Bearer $TOKEN&quot; \
+  -F versionCode=11 -F versionName=1.4.0 -F notes='fixes' -F force=false \
+  -F fileName=nightdesk-1.4.0-android.apk -F file=@app-release.apk
+</code></pre>
+<p>→ <code>201 {&quot;release&quot;:Release,&quot;manifest&quot;:Manifest|null}</code>. A client that sends <code>Expect: 100-continue</code> (curl does for large bodies) gets a rejected token or app <em>before</em> the package is sent. Allowed for the admin token and for a token scoped to this app.</p>
+<h3 id="channels-admin-or-app-token">Channels (admin or app token)</h3>
+<table>
+<thead>
+<tr>
+<th></th>
+<th></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>POST /v1/apps/{app}/{platform}/channels/{channel}</code> <code>{&quot;versionCode&quot;:N,&quot;minVersionCode&quot;?,&quot;force&quot;?}</code></td>
+<td>promote: point the channel at an existing release (also a lower one, to roll back). A minimum above the new release is lowered to it. → Manifest</td>
+</tr>
+<tr>
+<td><code>PATCH /v1/apps/{app}/{platform}/channels/{channel}</code> <code>{&quot;minVersionCode&quot;:N}</code></td>
+<td>change the minimum. → Manifest</td>
+</tr>
+</tbody>
+</table>
+<h3 id="yank-admin-or-app-token">Yank (admin or app token)</h3>
+<p><code>POST /v1/apps/{app}/{platform}/releases/{code}/yank</code> <code>{&quot;reason&quot;?}</code> and <code>…/unyank</code> → Release. A release that a channel currently offers is <code>409</code>; promote another one first.</p>
+<h3 id="statistics">Statistics</h3>
+<p><code>GET /v1/stats?app=nightdesk</code> (token of that app) or without <code>app</code> (admin):</p>
+<pre><code class="language-json">{&quot;apps&quot;:{&quot;nightdesk&quot;:{&quot;android&quot;:{&quot;downloads&quot;:{&quot;10&quot;:{&quot;count&quot;:42,&quot;last&quot;:&quot;…&quot;}},
+                                  &quot;checks&quot;:{&quot;stable/8&quot;:120,&quot;stable/10&quot;:311}}}}}
+</code></pre>
+<p><code>checks</code> counts update checks by <code>channel/installedVersionCode</code>: which versions are out there (at most 1000 distinct keys per platform).</p>
+<h3 id="tokens-admin">Tokens (admin)</h3>
+<p><code>POST /v1/tokens</code> <code>{&quot;name&quot;,&quot;admin&quot;:true}</code> or <code>{&quot;name&quot;,&quot;apps&quot;:[&quot;a&quot;,&quot;b&quot;]}</code> → <code>201 {&quot;token&quot;:&quot;rl_…&quot;,&quot;info&quot;:{…}}</code> (the secret is shown <strong>once</strong>; only its hash is stored). <code>GET /v1/tokens</code> lists them, <code>DELETE /v1/tokens/{id}</code> revokes (<code>204</code>).</p>
+<h2 id="json-rpc">JSON-RPC</h2>
+<p><code>POST /v1/rpc</code>, JSON-RPC 2.0: single calls, batches (≤ 32), notifications (no <code>id</code> → <code>204</code>). Params are a JSON <strong>object</strong>. Same <code>Authorization</code> header as REST; a bad token is <code>401</code> at HTTP level. Body limit 1 MiB, so packages are uploaded over REST only.</p>
+<p>Errors: <code>error.code</code> is <code>-32700</code> parse, <code>-32600</code> invalid request, <code>-32601</code> unknown method, <code>-32602</code> invalid params, or one of <code>-32001</code> not_found, <code>-32002</code> unauthorized, <code>-32003</code> forbidden, <code>-32004</code> conflict, <code>-32005</code> too_large, <code>-32006</code> unavailable. <code>error.data.code</code> always carries the API error code from the table above.</p>
+<table>
+<thead>
+<tr>
+<th>method</th>
+<th>auth</th>
+<th>params → result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>server.info</code></td>
+<td>public</td>
+<td>– → Info</td>
+</tr>
+<tr>
+<td><code>app.list</code></td>
+<td>public</td>
+<td>– → <code>{apps}</code></td>
+</tr>
+<tr>
+<td><code>app.get</code></td>
+<td>public</td>
+<td><code>{app}</code> → App</td>
+</tr>
+<tr>
+<td><code>update.check</code></td>
+<td>public</td>
+<td><code>{app,platform,channel?,versionCode}</code> → CheckResult</td>
+</tr>
+<tr>
+<td><code>update.wait</code></td>
+<td>public</td>
+<td>as <code>update.check</code> plus <code>waitSeconds?</code> → CheckResult, or <code>null</code> on timeout</td>
+</tr>
+<tr>
+<td><code>release.latest</code></td>
+<td>public</td>
+<td><code>{app,platform,channel?}</code> → Manifest</td>
+</tr>
+<tr>
+<td><code>release.get</code></td>
+<td>public</td>
+<td><code>{app,platform,versionCode}</code> → Release</td>
+</tr>
+<tr>
+<td><code>release.list</code></td>
+<td>public</td>
+<td><code>{app,platform,limit?,before?,includeYanked?}</code> → <code>{releases,next}</code></td>
+</tr>
+<tr>
+<td><code>app.create</code> / <code>app.update</code></td>
+<td>admin</td>
+<td>as REST → App</td>
+</tr>
+<tr>
+<td><code>app.delist</code> / <code>app.relist</code></td>
+<td>admin</td>
+<td><code>{app}</code> → as REST</td>
+</tr>
+<tr>
+<td><code>token.create</code> / <code>token.list</code> / <code>token.revoke</code></td>
+<td>admin</td>
+<td>as REST</td>
+</tr>
+<tr>
+<td><code>channel.promote</code></td>
+<td>app</td>
+<td><code>{app,platform,channel,versionCode,minVersionCode?,force?}</code> → Manifest</td>
+</tr>
+<tr>
+<td><code>channel.setMin</code></td>
+<td>app</td>
+<td><code>{app,platform,channel,minVersionCode}</code> → Manifest</td>
+</tr>
+<tr>
+<td><code>release.yank</code> / <code>release.unyank</code></td>
+<td>app</td>
+<td><code>{app,platform,versionCode,reason?}</code> → Release</td>
+</tr>
+<tr>
+<td><code>stats.get</code></td>
+<td>app</td>
+<td><code>{app?}</code> → StatsResult</td>
+</tr>
+<tr>
+<td><code>rpc.discover</code></td>
+<td>public</td>
+<td>– → every method with its auth level, params type and a one-line doc</td>
+</tr>
+</tbody>
+</table>
+<p>&quot;app&quot; means: admin token, or a token scoped to that app.</p>
+<pre><code class="language-sh">curl -fsS &quot;$BASE/v1/rpc&quot; -H 'Content-Type: application/json' \
+  -d '{&quot;jsonrpc&quot;:&quot;2.0&quot;,&quot;id&quot;:1,&quot;method&quot;:&quot;update.check&quot;,&quot;params&quot;:{&quot;app&quot;:&quot;nightdesk&quot;,&quot;platform&quot;:&quot;android&quot;,&quot;versionCode&quot;:8}}'
+</code></pre>
+<h2 id="the-signed-manifest">The signed manifest</h2>
+<pre><code class="language-json">{&quot;app&quot;:&quot;nightdesk&quot;,&quot;platform&quot;:&quot;android&quot;,&quot;channel&quot;:&quot;stable&quot;,&quot;versionCode&quot;:10,&quot;versionName&quot;:&quot;1.3.1&quot;,
+ &quot;file&quot;:&quot;nightdesk-1.3.1-android.apk&quot;,&quot;size&quot;:55076236,&quot;sha256&quot;:&quot;&lt;64 lowercase hex&gt;&quot;,
+ &quot;minVersionCode&quot;:0,&quot;notes&quot;:&quot;…&quot;,&quot;publishedAt&quot;:&quot;2026-10-27T06:00:00Z&quot;,
+ &quot;keyId&quot;:&quot;fc7d9c7533528770&quot;,&quot;signature&quot;:&quot;&lt;base64 Ed25519&gt;&quot;}
+</code></pre>
+<p>The signature covers these bytes, UTF-8, every line ending in <code>\n</code> (including the last):</p>
+<pre><code>relhub-release-v1
+app=&lt;app&gt;
+platform=&lt;platform&gt;
+channel=&lt;channel&gt;
+versionCode=&lt;decimal&gt;
+versionName=&lt;versionName&gt;
+file=&lt;file&gt;
+size=&lt;decimal&gt;
+sha256=&lt;hex&gt;
+minVersionCode=&lt;decimal&gt;
+publishedAt=&lt;publishedAt&gt;
+notesSha256=&lt;hex of SHA-256 over the notes' UTF-8 bytes; of the empty string if there are none&gt;
+</code></pre>
+<ul>
+<li><code>keyId</code> is a hint only (first 8 bytes of SHA-256 over the raw public key, hex). Verify against <strong>every</strong> pinned key.</li>
+<li>Public keys are 32-byte Ed25519 keys, base64 (standard alphabet); the signature is 64 bytes, base64.</li>
+<li>Field rules (reject a manifest that breaks them): <code>app</code>, <code>platform</code>, <code>channel</code> match the identifier patterns above; <code>file</code> matches <code>^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$</code> without <code>..</code>; <code>versionName</code> is 1–64 characters without control characters; <code>size</code> is 1 … 16 GiB; <code>0 ≤ minVersionCode ≤ versionCode</code>; <code>publishedAt</code> is RFC 3339.</li>
+<li>Check that <code>app</code>, <code>platform</code> and <code>channel</code> are the ones you asked for: a valid signature on another app's manifest is still a valid signature.</li>
+</ul>
+<p><strong>Key rotation</strong>: <code>relhub keys rotate -data DIR</code> (server stopped) makes a new signing key and archives the old one. On the next start the server re-signs every channel manifest with the new key <strong>only</strong>, so an app that pins just the old public key rejects every update offer from then on. An app must therefore already pin the new public key when the switch happens. Because the new key only exists after the rotation, prepare it on a <em>copy</em> of the data directory, ship its public key in your apps (alongside the old one), and switch the real server later: the tested procedure is in docs/OPERATIONS.md.</p>
+<h2 id="integration-examples">Integration examples</h2>
+<h3 id="go-sdk">Go (SDK)</h3>
+<pre><code class="language-go">keys, _ := relclient.ParseTrustedKeys(&quot;&lt;base64 public key&gt;&quot;)
+c, _ := relclient.New(&quot;https://host/release&quot;, relclient.WithTrustedKeys(keys...))
+t := relclient.Target{App: &quot;nightdesk&quot;, Platform: &quot;win-x64&quot;} // Channel defaults to stable
+
+u, err := c.Check(ctx, t, installedVersionCode)
+if err == nil &amp;&amp; u.UpdateAvailable {
+    // u.Mandatory: block the UI. Resumes a leftover .part, verifies size + SHA-256,
+    // then moves the file into place.
+    err = c.Download(ctx, *u.Manifest, &quot;update.zip&quot;, &amp;relclient.DownloadOptions{
+        Progress: func(done, total int64) { /* update the progress bar */ },
+    })
+}
+
+// Or react the moment a release is published:
+err = c.WatchLoop(ctx, t, installedVersionCode, func(u *relproto.CheckResult) error {
+    notify(u.Manifest.VersionName)
+    return nil // return an error to stop
+})
+</code></pre>
+<p>The same client publishes: <code>c.Publish(ctx, relclient.PublishRequest{…, Path: &quot;app.apk&quot;})</code> (needs <code>relclient.WithToken</code>).</p>
+<p><code>pkg/relclient</code> and <code>pkg/relproto</code> use only the standard library and build for Windows, Linux and (as a Go core behind a Kotlin shell) Android.</p>
+<h3 id="shell">Shell</h3>
+<pre><code class="language-sh">BASE=https://host/release; HAVE=8
+res=$(curl -fsS &quot;$BASE/v1/apps/nightdesk/check?platform=android&amp;versionCode=$HAVE&quot;)
+if [ &quot;$(echo &quot;$res&quot; | jq .updateAvailable)&quot; = true ]; then
+  want=$(echo &quot;$res&quot; | jq -r .manifest.sha256)
+  curl -fsS -C - -o update.apk &quot;$BASE/$(echo &quot;$res&quot; | jq -r .downloadPath)&quot;
+  [ &quot;$(sha256sum update.apk | cut -d' ' -f1)&quot; = &quot;$want&quot; ] || { echo corrupt; exit 1; }
+fi
+</code></pre>
+<p>(No signature check here: for scripts on a trusted network the checksum is enough; <code>relhub check -keys …</code> and <code>relhub download -keys …</code> verify the signature too.)</p>
+<h3 id="kotlin--android-sketch">Kotlin / Android (sketch)</h3>
+<pre><code class="language-kotlin">// Not compiled by this repository's tests; a minimal shape of the flow.
+val base = &quot;https://host/release&quot;
+val c = URL(&quot;$base/v1/apps/nightdesk/check?platform=android&amp;versionCode=${BuildConfig.VERSION_CODE}&quot;)
+val json = JSONObject(c.openStream().bufferedReader().use { it.readText() })
+val m = json.getJSONObject(&quot;manifest&quot;)
+// 1. verify m's signature over the payload above with the pinned Ed25519 key
+// 2. update only if m.getLong(&quot;versionCode&quot;) &gt; BuildConfig.VERSION_CODE
+// 3. download &quot;$base/${json.getString(&quot;downloadPath&quot;)}&quot; with Range resume, check size + sha256
+// 4. install through PackageInstaller (the system checks the signing certificate)
+</code></pre>
+<p>If the app has a Go core, call <code>relclient</code> from it instead and skip steps 1–3 in Kotlin.</p>
+<h3 id="c--net">C# / .NET</h3>
+<p>Use the <code>Relhub.Client</code> SDK (<code>sdk/csharp</code>, guide in <a href="docs/CSharp-SDK">C# SDK</a>). It implements everything on this page, including the Ed25519 check of the signed bytes, which the .NET base class library cannot do:</p>
+<pre><code class="language-csharp">using var client = new RelhubClient(&quot;https://host/release&quot;, new RelhubClientOptions().TrustKey(&quot;&lt;base64 public key&gt;&quot;));
+var update = await client.CheckAsync(new Target(&quot;nightdesk&quot;, &quot;win-x64&quot;), installedVersionCode);
+if (update.UpdateAvailable)
+{
+    // update.Manifest is verified; the verdict was recomputed from it. Resumes, checks size + SHA-256, renames into place.
+    await client.DownloadAsync(update.Manifest!, &quot;update.zip&quot;);
+}
+</code></pre>

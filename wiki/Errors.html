@@ -1,0 +1,121 @@
+<h1 id="错误码">错误码</h1>
+<p>所有接口出错时都返回统一的结构。</p>
+<p><strong>REST</strong>：HTTP 状态码 + JSON 正文</p>
+<pre><code class="language-json">{&quot;error&quot;:{&quot;code&quot;:&quot;not_found&quot;,&quot;message&quot;:&quot;app \&quot;ghost\&quot; not found&quot;}}
+</code></pre>
+<p><strong>JSON-RPC</strong>：<code>error.data.code</code> 里是同一个字符串错误码，<code>error.code</code> 是对应的数字（见下表）。请<strong>按字符串错误码判断</strong>，不要依赖 <code>message</code> 的文字，它可能会变。</p>
+<h2 id="错误码一览">错误码一览</h2>
+<table>
+<thead>
+<tr>
+<th>code</th>
+<th>HTTP</th>
+<th>JSON-RPC <code>error.code</code></th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>invalid_argument</code></td>
+<td>400</td>
+<td>-32602</td>
+<td>参数不合法：id 格式不对、缺字段、JSON 错误、versionCode 不是整数等</td>
+</tr>
+<tr>
+<td><code>unauthorized</code></td>
+<td>401</td>
+<td>-32002</td>
+<td>写接口没带 token，或 token 无效 / 已吊销（响应带 <code>WWW-Authenticate: Bearer</code>）</td>
+</tr>
+<tr>
+<td><code>forbidden</code></td>
+<td>403</td>
+<td>-32003</td>
+<td>token 无权操作这个应用，或该操作需要管理员 token</td>
+</tr>
+<tr>
+<td><code>app_delisted</code></td>
+<td>403</td>
+<td>-32007</td>
+<td>应用已被管理员下架</td>
+</tr>
+<tr>
+<td><code>not_found</code></td>
+<td>404</td>
+<td>-32001</td>
+<td>应用、平台、渠道或版本不存在；渠道上还没发布过；下载的版本已被撤回</td>
+</tr>
+<tr>
+<td><code>conflict</code></td>
+<td>409</td>
+<td>-32004</td>
+<td>versionCode 没有比已发布的大；撤回仍被渠道提供的版本；promote 已撤回的版本；创建已存在的应用</td>
+</tr>
+<tr>
+<td><code>too_large</code></td>
+<td>413</td>
+<td>-32005</td>
+<td>安装包超过服务端上限（默认 2 GiB）</td>
+</tr>
+<tr>
+<td><code>unavailable</code></td>
+<td>503</td>
+<td>-32006</td>
+<td>等待中的长轮询太多；渠道提供的安装包在磁盘上缺失；反向代理返回 502/503/504</td>
+</tr>
+<tr>
+<td><code>internal</code></td>
+<td>500</td>
+<td>-32603</td>
+<td>服务端内部错误</td>
+</tr>
+</tbody>
+</table>
+<p>响应没有错误正文时（例如被代理拦截），SDK 按 HTTP 状态反推错误码：400→<code>invalid_argument</code>、401→<code>unauthorized</code>、403→<code>forbidden</code>、404→<code>not_found</code>、409→<code>conflict</code>、413→<code>too_large</code>、502/503/504→<code>unavailable</code>，其他→<code>internal</code>。</p>
+<p>JSON-RPC 协议本身的错误另有 <code>-32700</code>（解析失败）、<code>-32600</code>（请求无效）、<code>-32601</code>（方法不存在）。</p>
+<h2 id="客户端该怎么做">客户端该怎么做</h2>
+<h3 id="invalid_argument400"><code>invalid_argument</code>（400）</h3>
+<p>请求本身有问题，重试不会成功。检查参数：应用 id、平台名、渠道名是否符合命名规则，<code>versionCode</code> 是否是整数。</p>
+<p>SDK 在<strong>验签失败</strong>（签名不是来自内置的任何公钥）或 manifest 不是你请求的 app/platform/channel 时也会报这个错误码。这时<strong>不要安装</strong>，检查应用里内置的公钥是否与 <code>relhub keys</code> 一致；服务端做过密钥轮换的话，应用需要同时内置新旧公钥。</p>
+<h3 id="unauthorized401"><code>unauthorized</code>（401）</h3>
+<p>只会出现在写接口上（读接口会忽略无效 token）。检查 <code>Authorization: Bearer &lt;token&gt;</code> 是否带上、token 是否被吊销。不要自动重试。</p>
+<h3 id="forbidden403"><code>forbidden</code>（403）</h3>
+<p>token 有效，但无权做这件事：应用 token 操作了别的应用，或调用了只有管理员能用的接口（建应用、签发 token、下架/上架、不带 <code>app</code> 的统计）。换用正确的 token，不要重试。</p>
+<h3 id="app_delisted403"><code>app_delisted</code>（403）</h3>
+<p>消息形如：</p>
+<pre><code>应用 &quot;nightdesk&quot; 已下架，请联系管理员上架
+</code></pre>
+<p>管理员把这个应用下架了（见 <a href="docs/Admin">管理面板</a>）。对匿名请求，应用详情、检查更新、watch、latest、版本列表/详情和下载都会返回这个错误。</p>
+<p>客户端应当：</p>
+<ul>
+<li><strong>不要循环重试</strong>，也不要缩短检查间隔。这不是临时故障，在管理员上架之前每次都会得到同样的结果；</li>
+<li>把服务端返回的 <code>message</code> <strong>原样展示</strong>给用户（它已经是中文提示），而不是显示成「网络错误」或「没有更新」；</li>
+<li>保持当前已安装的版本正常运行，按平常的周期（例如下次启动或几小时后）再检查一次即可；</li>
+<li>正在进行的 <code>watch</code> 长轮询循环收到它应当停止，而不是立刻再发起。</li>
+</ul>
+<p>Go SDK 用 <code>apiErr.Code == &quot;app_delisted&quot;</code> 判断，C# SDK 用 <code>e.Code == &quot;app_delisted&quot;</code> 判断。</p>
+<h3 id="not_found404"><code>not_found</code>（404）</h3>
+<ul>
+<li>检查更新时：渠道上还没有发布任何版本，或应用 / 平台 id 写错了。对已上线的客户端来说，通常当作「没有更新」处理，按正常周期再查；</li>
+<li>下载时：这个版本已被撤回。重新调用 <code>check</code> 拿到当前提供的版本；</li>
+<li>基础地址配错（少了反向代理的路径前缀）也会表现为 404，第一次接入时先用 <code>GET /v1/info</code> 确认地址。</li>
+</ul>
+<h3 id="conflict409"><code>conflict</code>（409）</h3>
+<p>发布端的错误，客户端检查更新不会遇到。</p>
+<ul>
+<li>发布时：versionCode 没有比该平台曾经发布过的最大值更大（包括已撤回的）。<strong>不要重试同一个 versionCode</strong>；如果是流水线重跑，先查这个版本是否已经发布成功；</li>
+<li>撤回时：这个版本还被某个渠道提供，先 promote 渠道到别的版本；</li>
+<li>promote 时：目标版本已被撤回，需要先 <code>unyank</code>。</li>
+</ul>
+<h3 id="too_large413"><code>too_large</code>（413）</h3>
+<p>安装包超过服务端上限。缩小产物，或请管理员调大上限（<code>RELHUB_MAX_SIZE</code>）。</p>
+<h3 id="unavailable503"><code>unavailable</code>（503）</h3>
+<p>临时问题，可以重试，但要<strong>指数退避</strong>（例如 1 秒、2 秒、4 秒……上限几分钟），不要紧密循环。Go / C# SDK 的 <code>Download</code> 和 <code>WatchLoop</code> 已经内置了重试；单次的 <code>Check</code> 由你决定。如果配置了备用服务器，SDK 会自动换下一台。</p>
+<h3 id="internal500"><code>internal</code>（500）</h3>
+<p>服务端错误。按 <code>unavailable</code> 的方式退避重试几次；持续出现请把 <code>message</code> 和时间报告给服务端管理员。C# SDK 收到读不懂的响应（例如被登录页拦截返回了 HTML）也会报这个错误码，这种情况通常是基础地址或代理配置不对。</p>
+<h2 id="不是服务端错误码的情况">不是服务端错误码的情况</h2>
+<ul>
+<li><strong>校验失败</strong>：下载的文件大小或 SHA-256 与 manifest 不符。Go SDK 返回 <code>relclient.ErrChecksum</code>，C# SDK 抛 <code>ChecksumException</code>。丢弃文件，重新下载；</li>
+<li><strong>网络错误 / 超时</strong>：按 <code>unavailable</code> 处理；</li>
+<li><strong><code>204 No Content</code></strong>：<code>watch</code> 长轮询在等待时间内没有新版本，这不是错误，直接再调一次 <code>watch</code>。</li>
+</ul>

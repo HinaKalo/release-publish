@@ -1,0 +1,92 @@
+<h1 id="relhub-开发者文档">relhub 开发者文档</h1>
+<p>relhub（release-publish）是一个自托管的<strong>发布托管 + 自动更新</strong>服务：一台服务器存放你所有应用的安装包，用 Ed25519 签名告诉客户端「有没有新版本、该不该强制更新」，客户端下载后自己校验再安装。同一套功能同时提供 <strong>REST</strong> 和 <strong>JSON-RPC 2.0</strong> 两种接口，并有 Go、C# 两个官方 SDK，以及一个 Android 应用市场客户端。</p>
+<p>本文档内置在服务端程序里，站点上的地址是 <code>/docs</code>；源文件在仓库的 <code>wiki/</code> 目录。</p>
+<h2 id="从哪里开始">从哪里开始</h2>
+<table>
+<thead>
+<tr>
+<th>你想做的事</th>
+<th>看这页</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>第一次接入：建应用、发版本、让客户端检查更新</td>
+<td><a href="docs/Quick-Start">快速接入</a></td>
+</tr>
+<tr>
+<td>查某个接口的路径、参数、返回值，或签名的确切字节</td>
+<td><a href="docs/REST-API">REST API 与 JSON-RPC</a></td>
+</tr>
+<tr>
+<td>Go 应用接入</td>
+<td><a href="docs/Go-SDK">Go SDK</a></td>
+</tr>
+<tr>
+<td>.NET 应用接入（WPF、Avalonia、控制台、服务）</td>
+<td><a href="docs/CSharp-SDK">C# SDK</a></td>
+</tr>
+<tr>
+<td>Android 手机上浏览、安装应用</td>
+<td><a href="docs/Android">Android 应用市场</a></td>
+</tr>
+<tr>
+<td>在 CI 流水线里自动发布</td>
+<td><a href="docs/Publish-CI">CI 自动发布</a></td>
+</tr>
+<tr>
+<td>收到错误时客户端该怎么做</td>
+<td><a href="docs/Errors">错误码</a></td>
+</tr>
+<tr>
+<td>管理员登录、下架/上架应用</td>
+<td><a href="docs/Admin">管理面板</a></td>
+</tr>
+</tbody>
+</table>
+<p>服务端的部署、备份、密钥轮换等运维内容不在 wiki 里，见仓库的 <code>docs/OPERATIONS.md</code>。</p>
+<h2 id="核心概念">核心概念</h2>
+<h3 id="app应用">app（应用）</h3>
+<p>你要发布的一个产品，例如 <code>nightdesk</code>。id 必须匹配 <code>^[a-z][a-z0-9-]{1,31}$</code>（小写字母开头，2–32 个字符）。应用由管理员<strong>显式创建</strong>，发布前必须先存在。</p>
+<h3 id="platform平台">platform（平台）</h3>
+<p>应用的一个构建目标：<code>android</code>、<code>win-x64</code>、<code>linux-arm64</code>、<code>macos-arm64</code> 等，名字自定（<code>^[a-z0-9][a-z0-9_-]{0,23}$</code>）。<strong>每个平台有自己独立的版本序列</strong>，Windows 版和 Android 版的版本号互不影响。</p>
+<h3 id="release发行版本">release（发行版本）</h3>
+<p>一次上传的安装包，由 <code>(app, platform, versionCode)</code> 唯一确定。发布后文件<strong>不可修改</strong>；发错了只能撤回（yank）再发一个更高版本。</p>
+<h3 id="versioncode-与-versionname">versionCode 与 versionName</h3>
+<ul>
+<li><code>versionCode</code>：整数，同一平台内<strong>必须严格递增</strong>（比曾经发布过的任何版本都大，包括已撤回的），否则返回 <code>conflict</code>。客户端只靠它比较新旧。Android 上它必须等于 APK 自身的 <code>versionCode</code>。</li>
+<li><code>versionName</code>：给人看的版本名，如 <code>1.6.1</code>，不参与比较。</li>
+</ul>
+<h3 id="channel渠道">channel（渠道）</h3>
+<p>渠道是「这个渠道上的客户端会被推送哪个版本」的<strong>指针</strong>，外加一个强制更新下限 <code>minVersionCode</code>。默认渠道是 <code>stable</code>；发布或 promote 到 <code>beta</code>、<code>nightly</code> 等名字时会自动创建（<code>^[a-z][a-z0-9-]{0,15}$</code>）。promote 只移动指针、不复制文件，所以「先 beta 后 stable」和「回滚到旧版本」都只是一次 promote。</p>
+<h3 id="签名清单signed-manifest">签名清单（signed manifest）</h3>
+<p>服务端对每个渠道当前提供的版本生成一份清单：应用、平台、渠道、versionCode、versionName、文件名、大小、SHA-256、<code>minVersionCode</code>、发布时间、更新说明的哈希，并用服务端的 <strong>Ed25519</strong> 私钥签名。客户端应当：</p>
+<ol>
+<li>在应用里<strong>内置（pin）服务端公钥</strong>（<code>GET /v1/info</code> 或 <code>relhub keys</code> 可以看到），不要运行时从同一台服务器取公钥；</li>
+<li>用内置公钥验证清单签名，并确认清单里的 app/platform/channel 就是自己请求的；</li>
+<li><strong>根据清单自己判断</strong>是否有更新、是否强制（响应里的 <code>updateAvailable</code>、<code>mandatory</code> 不在签名范围内）；</li>
+<li>下载后核对大小和 SHA-256。</li>
+</ol>
+<p>Go 和 C# SDK 已经替你做完这些。签名的确切字节格式见 <a href="docs/REST-API#the-signed-manifest">REST API 与 JSON-RPC</a>。</p>
+<h3 id="minversioncode-与强制更新">minVersionCode 与强制更新</h3>
+<p>每个渠道有一个 <code>minVersionCode</code>。已安装版本<strong>低于</strong>它的客户端必须更新：检查结果里 <code>mandatory: true</code>，应用应当阻止用户继续使用旧版本，直到更新完成。<code>0</code> 表示不强制。发布时加 <code>force=true</code> 会把本次版本设为下限。</p>
+<h3 id="yank撤回">yank（撤回）</h3>
+<p>撤回一个 release 后，它不能再被任何渠道提供，也不能再下载。<strong>某个渠道正在提供的版本不能直接撤回</strong>（<code>conflict</code>），要先把渠道 promote 到别的版本。撤回不会释放它的 versionCode。已经装上坏版本的客户端不会被降级，要让它们换到修复版，必须发布一个 versionCode 更高的新版本。</p>
+<h3 id="delist下架">delist（下架）</h3>
+<p>管理员可以把整个应用<strong>下架</strong>：它从公开列表中消失，匿名的检查更新、下载等请求都会收到 <code>app_delisted</code> 错误；应用自己的 token 和管理员 token 不受影响。详见 <a href="docs/Admin">管理面板</a>。</p>
+<h3 id="token令牌">token（令牌）</h3>
+<p>读取（检查更新、下载、列表）不需要 token；写入（发布、promote、撤回、管理）需要 <code>Authorization: Bearer &lt;token&gt;</code>。token 分两种：</p>
+<ul>
+<li><strong>管理员 token</strong>：可以做一切事情，包括建应用、签发 token、下架/上架。</li>
+<li><strong>按应用限定的 token</strong>：只能对指定应用发布、promote、撤回、改下限、看统计。<strong>CI 里只用这种。</strong></li>
+</ul>
+<h2 id="一次更新检查的全过程">一次更新检查的全过程</h2>
+<pre><code>应用启动时、以及之后每隔几小时（或用 watch 长轮询）：
+  GET /v1/apps/{app}/check?platform=P&amp;channel=stable&amp;versionCode=&lt;已安装&gt;
+  → 用内置公钥验证 manifest 签名
+  → manifest.versionCode &gt; 已安装？  否 → 结束
+                                     是 → manifest.minVersionCode &gt; 已安装？是则强制更新
+  GET {base}/{downloadPath}          （中断了就用 Range 续传）
+  → 核对大小和 SHA-256
+  → 交给安装器（Android：PackageInstaller；Windows：替换文件并重启）
+</code></pre>

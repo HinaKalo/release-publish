@@ -1,0 +1,151 @@
+<h1 id="ci-自动发布">CI 自动发布</h1>
+<p>在流水线的最后一步把构建产物发布到 relhub。CI 机器上不需要装 <code>relhub</code>，一条 curl 就够；已经有 <code>relhub</code> 可执行文件或在用 Go/C# SDK 的话，也可以用它们。</p>
+<h2 id="准备">准备</h2>
+<ol>
+<li>
+<p>管理员给这个应用签发一个<strong>应用专用 token</strong>（不要把管理员 token 放进 CI）：</p>
+<pre><code class="language-sh">relhub token create -name ci-nightdesk -app nightdesk
+</code></pre>
+</li>
+<li>
+<p>把两个值存进 CI 的密钥库：</p>
+<ul>
+<li><code>RELHUB_URL</code>：服务器基础地址，例如 <code>https://host/release</code>；</li>
+<li><code>RELHUB_TOKEN</code>：上一步输出的 <code>rl_…</code>（只显示一次）。</li>
+</ul>
+</li>
+<li>
+<p>确保 CI runner 能访问 <code>RELHUB_URL</code>。如果服务器只在内网 / tailnet 内可达，要用能进这个网络的 self-hosted runner，或者先让 runner 加入网络。</p>
+</li>
+</ol>
+<h2 id="决定-versioncode">决定 versionCode</h2>
+<p><code>versionCode</code> 在同一平台内必须严格递增，被占用过的（包括已撤回的）不能再用。常见做法：</p>
+<table>
+<thead>
+<tr>
+<th>平台</th>
+<th>建议</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Android</td>
+<td>必须等于 APK 的 <code>versionCode</code>，从 Gradle 构建里读出来再传给发布步骤</td>
+</tr>
+<tr>
+<td>桌面（<code>主.次.补丁</code>）</td>
+<td><code>主×10000 + 次×100 + 补丁</code>，例如 <code>1.6.1</code> → <code>10601</code>；<code>relhub publish</code> 省略 <code>-code</code> 时就是这么推导的</td>
+</tr>
+<tr>
+<td>每次提交都发 nightly</td>
+<td>CI 的递增构建号，例如 GitHub Actions 的 <code>github.run_number</code>，发到 <code>nightly</code> 渠道</td>
+</tr>
+</tbody>
+</table>
+<h2 id="用-curl-发布">用 curl 发布</h2>
+<pre><code class="language-sh">curl --fail-with-body -sS -X POST &quot;$RELHUB_URL/v1/apps/nightdesk/win-x64/releases&quot; \
+  -H &quot;Authorization: Bearer $RELHUB_TOKEN&quot; \
+  -F versionCode=10601 \
+  -F versionName=1.6.1 \
+  -F channel=stable \
+  -F notes=&quot;$(cat CHANGELOG.md)&quot; \
+  -F sha256=&quot;$(sha256sum dist/nightdesk.zip | cut -d' ' -f1)&quot; \
+  -F fileName=nightdesk-1.6.1-win-x64.zip \
+  -F file=@dist/nightdesk.zip
+</code></pre>
+<p>要点：</p>
+<ul>
+<li><strong><code>file</code> 必须是最后一个字段</strong>。字段在前，服务端就能在接收安装包之前拒绝过低的 versionCode 或无效的 token。</li>
+<li><code>--fail-with-body</code>（curl ≥ 7.76）在失败时输出服务端的 <code>{&quot;error&quot;:{&quot;code&quot;:…,&quot;message&quot;:…}}</code>，方便在日志里看原因；老版本 curl 用 <code>-f</code> 也行，只是看不到正文。</li>
+<li><code>sha256</code> 可选：服务端核对，不一致就拒绝，防止上传过程中出错。</li>
+<li><code>notes</code> 最长 8192 字节。</li>
+<li><code>channel</code> 留空（<code>-F channel=</code>）表示只上传、不上线，之后再用 promote 上线；<code>-F force=true</code> 把本次版本设为强制更新下限。</li>
+<li>成功返回 <code>201</code>。字段完整列表见 <a href="docs/REST-API#publish">REST API 与 JSON-RPC</a>。</li>
+</ul>
+<h2 id="用-relhub-publish-发布">用 <code>relhub publish</code> 发布</h2>
+<p><code>relhub</code> 会读环境变量 <code>RELHUB_URL</code> 和 <code>RELHUB_TOKEN</code>：</p>
+<pre><code class="language-sh">relhub publish -app nightdesk -platform win-x64 -file dist/nightdesk.zip \
+  -version 1.6.1 -notes-file CHANGELOG.md
+</code></pre>
+<p>模块名 <code>relhub</code> 没有域名，不能 <code>go install</code> 远程获取。要在 CI 里用它，可以在检出本仓库后 <code>go build -o relhub ./cmd/relhub</code>，或者把预先构建好的二进制放进 runner。</p>
+<h2 id="github-actions-示例">GitHub Actions 示例</h2>
+<p>推送 <code>v*</code> 标签时构建并发布 Windows 版：</p>
+<pre><code class="language-yaml">name: release
+on:
+  push:
+    tags: ['v*']
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest        # 服务器只在内网可达时换成 self-hosted runner
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: ./build.sh --target win-x64 --out dist/nightdesk.zip   # 换成你的构建命令
+
+      - name: Compute version
+        id: ver
+        run: |
+          name=&quot;${GITHUB_REF_NAME#v}&quot;                      # v1.6.1 -&gt; 1.6.1
+          IFS=. read -r major minor patch &lt;&lt;&lt; &quot;$name&quot;
+          echo &quot;name=$name&quot; &gt;&gt; &quot;$GITHUB_OUTPUT&quot;
+          echo &quot;code=$((major*10000 + minor*100 + patch))&quot; &gt;&gt; &quot;$GITHUB_OUTPUT&quot;
+
+      - name: Publish to relhub
+        env:
+          RELHUB_URL: ${{ secrets.RELHUB_URL }}
+          RELHUB_TOKEN: ${{ secrets.RELHUB_TOKEN }}
+        run: |
+          curl --fail-with-body -sS -X POST &quot;$RELHUB_URL/v1/apps/nightdesk/win-x64/releases&quot; \
+            -H &quot;Authorization: Bearer $RELHUB_TOKEN&quot; \
+            -F versionCode=${{ steps.ver.outputs.code }} \
+            -F versionName=${{ steps.ver.outputs.name }} \
+            -F notes=&quot;Release ${{ steps.ver.outputs.name }}&quot; \
+            -F sha256=&quot;$(sha256sum dist/nightdesk.zip | cut -d' ' -f1)&quot; \
+            -F fileName=nightdesk-${{ steps.ver.outputs.name }}-win-x64.zip \
+            -F file=@dist/nightdesk.zip
+</code></pre>
+<p>先 beta 后 stable 的流程：CI 发布时加 <code>-F channel=beta</code>，人工验证后再把 stable 指过去（只移动指针，不复制文件）：</p>
+<pre><code class="language-sh">curl --fail-with-body -sS -X POST &quot;$RELHUB_URL/v1/apps/nightdesk/win-x64/channels/stable&quot; \
+  -H &quot;Authorization: Bearer $RELHUB_TOKEN&quot; -H 'Content-Type: application/json' \
+  -d '{&quot;versionCode&quot;:10601}'
+</code></pre>
+<h2 id="失败了怎么办">失败了怎么办</h2>
+<table>
+<thead>
+<tr>
+<th>错误</th>
+<th>含义</th>
+<th>处理</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>conflict</code> 409</td>
+<td>versionCode 没有比已发布的大</td>
+<td>不要重试。如果是同一个流水线重跑，先查一下这个版本是否已经发布成功：<code>GET /v1/apps/{app}/{platform}/releases/{versionCode}</code></td>
+</tr>
+<tr>
+<td><code>unauthorized</code> 401</td>
+<td>token 缺失、写错或已吊销</td>
+<td>检查密钥库里的 <code>RELHUB_TOKEN</code></td>
+</tr>
+<tr>
+<td><code>forbidden</code> 403</td>
+<td>token 无权操作这个应用</td>
+<td>让管理员签发包含这个应用的 token</td>
+</tr>
+<tr>
+<td><code>too_large</code> 413</td>
+<td>安装包超过服务端上限（默认 2 GiB）</td>
+<td>缩小产物，或让管理员调大上限</td>
+</tr>
+<tr>
+<td><code>unavailable</code> 503、网络错误</td>
+<td>服务端或反向代理暂时不可用</td>
+<td>稍后重试；重试后若得到 <code>conflict</code>，按第一行处理</td>
+</tr>
+</tbody>
+</table>
+<p>所有错误码见 <a href="docs/Errors">错误码</a>。发布不可修改：发错了就撤回（<code>POST …/releases/{code}/yank</code>），再发一个 versionCode 更高的修复版。</p>

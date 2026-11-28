@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <RootNamespace>Relhub</RootNamespace>
+    <AssemblyName>Relhub.Client</AssemblyName>
+    <PackageId>Relhub.Client</PackageId>
+    <Version>1.0.0</Version>
+    <Description>Client SDK for the release-publish server: check for updates, wait for new releases, download with resume and verification, publish. No dependencies beyond the .NET base class library.</Description>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <!-- The models are documented by docs/CSHARP.md; the client and options carry XML docs. -->
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Relhub.Client.Tests" />
+  </ItemGroup>
+</Project>

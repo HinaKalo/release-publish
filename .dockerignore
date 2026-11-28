@@ -1,0 +1,7 @@
+*
+!build.zig
+!build.zig.zon
+!LICENSE
+!src/
+!web/
+!wiki/

@@ -1,0 +1,943 @@
+<h1 id="c-sdk-使用文档relhubclient">C# SDK 使用文档（<code>Relhub.Client</code>）</h1>
+<p><code>Relhub.Client</code> 是 release-publish 的 C# 客户端：让 .NET 应用（WPF、WinForms、Avalonia、控制台、后台服务）用几行代码接入「检查更新 → 下载 → 校验」，也让 CI 和工具用同一个包发布、管理发行版本。它和 <a href="docs/Go-SDK">Go SDK</a> 功能对等、行为一致。</p>
+<ul>
+<li><strong>零依赖</strong>：只用 .NET 基础类库（<code>System.Net.Http</code>、<code>System.Text.Json</code>、<code>System.Numerics</code>、<code>System.Security.Cryptography</code>）。<code>.nupkg</code> 里没有任何包依赖。</li>
+<li><strong>自带 Ed25519 验签</strong>：.NET 基础类库没有 Ed25519，所以 SDK 内置了一个只做验签的托管实现。它用 Go 标准库（也就是服务端签名所用的实现）生成的测试向量验证过，实测约 6 ms 一次。</li>
+<li>目标框架 <code>net8.0</code> 和 <code>net10.0</code>（同一份 <code>.nupkg</code> 含两套）。</li>
+<li><code>RelhubClient</code> 线程安全，一个进程里建一个、到处共用即可。</li>
+<li>源码在 <code>sdk/csharp/</code>。协议细节见 <a href="docs/REST-API">REST-API</a>，服务端运维见 docs/OPERATIONS.md。</li>
+</ul>
+<h2 id="目录">目录</h2>
+<ol>
+<li><a href="docs/CSharp-SDK#1-%E4%BA%94%E5%88%86%E9%92%9F%E4%B8%8A%E6%89%8B">五分钟上手</a></li>
+<li><a href="docs/CSharp-SDK#2-%E6%8A%8A-sdk-%E5%BC%95%E5%85%A5%E4%BD%A0%E7%9A%84%E9%A1%B9%E7%9B%AE">把 SDK 引入你的项目</a></li>
+<li><a href="docs/CSharp-SDK#3-%E5%BF%85%E9%A1%BB%E5%85%88%E6%87%82%E7%9A%84%E6%A6%82%E5%BF%B5">必须先懂的概念</a></li>
+<li><a href="docs/CSharp-SDK#4-%E5%88%9B%E5%BB%BA%E5%AE%A2%E6%88%B7%E7%AB%AF">创建客户端</a></li>
+<li><a href="docs/CSharp-SDK#5-%E6%A3%80%E6%9F%A5%E6%9B%B4%E6%96%B0-checkasync">检查更新 <code>CheckAsync</code></a></li>
+<li><a href="docs/CSharp-SDK#6-%E4%B8%8B%E8%BD%BD-downloadasync">下载 <code>DownloadAsync</code></a></li>
+<li><a href="docs/CSharp-SDK#7-%E7%AD%89%E5%BE%85%E6%96%B0%E7%89%88%E6%9C%AC-watchasync--watchloopasync">等待新版本 <code>WatchAsync</code> / <code>WatchLoopAsync</code></a></li>
+<li><a href="docs/CSharp-SDK#8-%E6%9F%A5%E8%AF%A2">查询</a></li>
+<li><a href="docs/CSharp-SDK#9-%E5%8F%91%E5%B8%83-publishasync">发布 <code>PublishAsync</code></a></li>
+<li><a href="docs/CSharp-SDK#10-%E7%AE%A1%E7%90%86%E6%8E%A5%E5%8F%A3">管理接口</a></li>
+<li><a href="docs/CSharp-SDK#11-json-rpc-callasync">JSON-RPC <code>CallAsync</code></a></li>
+<li><a href="docs/CSharp-SDK#12-%E9%94%99%E8%AF%AF%E5%A4%84%E7%90%86">错误处理</a></li>
+<li><a href="docs/CSharp-SDK#13-%E9%9B%86%E6%88%90%E6%96%B9%E6%A1%88">集成方案</a></li>
+<li><a href="docs/CSharp-SDK#14-%E6%B5%8B%E8%AF%95%E4%B8%8E%E9%AA%8C%E8%AF%81">测试与验证</a></li>
+<li><a href="docs/CSharp-SDK#15-%E6%8E%92%E9%9A%9C">排障</a></li>
+<li><a href="docs/CSharp-SDK#16-api-%E9%80%9F%E6%9F%A5%E4%B8%8E-go-%E5%AF%B9%E7%85%A7">API 速查与 Go 对照</a></li>
+<li><a href="docs/CSharp-SDK#17-%E5%AE%9E%E7%8E%B0%E8%AF%B4%E6%98%8E%E4%B8%8E%E9%99%90%E5%88%B6">实现说明与限制</a></li>
+</ol>
+<hr>
+<h2 id="1-五分钟上手">1. 五分钟上手</h2>
+<p>一个完整的「检查并下载更新」程序已放在仓库里并实测通过：<code>sdk/csharp/samples/SelfUpdate</code>。核心就这些：</p>
+<pre><code class="language-csharp">using System;
+using Relhub;
+
+// 发行服务的公钥（relhub keys 可查看），编译进应用。
+const string PinnedKey = &quot;k4thZR+OVYSGAT/9j5F39csgGqTL0t3X6GYdNCmuRI8=&quot;;
+
+using var client = new RelhubClient(
+    &quot;https://release.moonl.cloud&quot;,
+    new RelhubClientOptions().TrustKey(PinnedKey));
+
+const long installed = 10601; // 当前运行版本的 versionCode
+var update = await client.CheckAsync(new Target(&quot;nightdesk&quot;, &quot;win-x64&quot;), installed);
+if (!update.UpdateAvailable)
+{
+    Console.WriteLine(&quot;已是最新&quot;);
+    return;
+}
+Console.WriteLine($&quot;新版本 {update.Manifest!.VersionName}，强制更新: {update.Mandatory}&quot;);
+
+// 续传、校验大小和 SHA-256，通过后才改名到位。
+await client.DownloadAsync(update.Manifest, &quot;update.zip&quot;);
+</code></pre>
+<p>命令行直接试用参考实现（把 <code>&lt;公钥&gt;</code> 换成 <code>relhub keys</code> 输出的那一行）：</p>
+<pre><code class="language-sh">dotnet run --project sdk/csharp/samples/SelfUpdate -- \
+  --url https://release.moonl.cloud --keys &lt;公钥&gt; \
+  --app nightdesk --platform win-x64 --code 10601 --out update.zip
+# --watch：不立即回答，等到下一个新版本发布再下载
+</code></pre>
+<hr>
+<h2 id="2-把-sdk-引入你的项目">2. 把 SDK 引入你的项目</h2>
+<p>三种方式，<strong>前两种都已在本仓库的 <code>test.sh</code> 里实测</strong>。</p>
+<h3 id="方式-aprojectreference-指向源码同一台机器开发">方式 A：<code>ProjectReference</code> 指向源码（同一台机器开发）</h3>
+<p>在你的应用的 <code>.csproj</code> 里：</p>
+<pre><code class="language-xml">&lt;ItemGroup&gt;
+  &lt;ProjectReference Include=&quot;/path/to/release-publish/sdk/csharp/src/Relhub.Client/Relhub.Client.csproj&quot; /&gt;
+&lt;/ItemGroup&gt;
+</code></pre>
+<p>Windows 上的路径按实际位置写（可以用相对路径）。应用的目标框架是 <code>net8.0</code>、<code>net10.0</code> 或它们的 <code>-windows</code> 变体都能引用，例如 NightDesk 的 <code>net10.0-windows</code>。</p>
+<h3 id="方式-b本地-nuget-源ci-或别的机器构建">方式 B：本地 NuGet 源（CI 或别的机器构建）</h3>
+<pre><code class="language-sh">dotnet pack sdk/csharp/src/Relhub.Client -c Release -o ./nupkgs      # 产出 Relhub.Client.1.0.0.nupkg
+</code></pre>
+<p>把 <code>./nupkgs</code> 当作一个文件夹源，在你的应用旁放一个 <code>nuget.config</code>：</p>
+<pre><code class="language-xml">&lt;configuration&gt;
+  &lt;packageSources&gt;
+    &lt;add key=&quot;local&quot; value=&quot;./nupkgs&quot; /&gt;
+    &lt;add key=&quot;nuget.org&quot; value=&quot;https://api.nuget.org/v3/index.json&quot; /&gt;
+  &lt;/packageSources&gt;
+&lt;/configuration&gt;
+</code></pre>
+<pre><code class="language-xml">&lt;ItemGroup&gt;
+  &lt;PackageReference Include=&quot;Relhub.Client&quot; Version=&quot;1.0.0&quot; /&gt;
+&lt;/ItemGroup&gt;
+</code></pre>
+<p>升级 SDK 时改 <code>Version</code>（在 <code>Relhub.Client.csproj</code> 里改 <code>&lt;Version&gt;</code>）并重新 <code>dotnet pack</code>。</p>
+<h3 id="方式-c直接复制源码">方式 C：直接复制源码</h3>
+<p>把 <code>sdk/csharp/src/Relhub.Client/*.cs</code> 复制进你的项目即可（文件之间只互相引用，没有外部依赖）。需要 C# 10 以上（我用 C# 10、11、12 和最新版都编译通过了），建议开启 <code>&lt;Nullable&gt;enable&lt;/Nullable&gt;</code>。适合只有一个小项目、不想碰 NuGet 的情况。升级时手动同步。</p>
+<blockquote>
+<p>公开的类型都在命名空间 <code>Relhub</code> 下：<code>RelhubClient</code>、<code>RelhubClientOptions</code>、<code>Target</code>、<code>Manifest</code>、<code>CheckResult</code>、<code>DownloadOptions</code>、<code>PublishRequest</code>、<code>RelhubException</code>、<code>ChecksumException</code>、<code>ErrorCodes</code>、<code>RelhubKeys</code>、<code>Identifiers</code> 等。</p>
+</blockquote>
+<hr>
+<h2 id="3-必须先懂的概念">3. 必须先懂的概念</h2>
+<table>
+<thead>
+<tr>
+<th>概念</th>
+<th>一句话</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Target</strong></td>
+<td>要更新什么：<code>App</code>（应用 id）+ <code>Platform</code>（<code>android</code>、<code>win-x64</code>…）+ <code>Channel</code>（默认 <code>stable</code>）。</td>
+</tr>
+<tr>
+<td><strong>versionCode</strong></td>
+<td>整数版本号，<strong>越大越新</strong>，每个 platform 内严格递增。检查更新时传「当前安装版本」的 versionCode。<code>versionName</code>（如 <code>1.6.1</code>）只用于展示。</td>
+</tr>
+<tr>
+<td><strong>channel</strong></td>
+<td>渠道。<code>stable</code> 是默认；可以有 <code>beta</code> 等。渠道只是指向某个 release 的指针，外加一个强制更新下限 <code>minVersionCode</code>。</td>
+</tr>
+<tr>
+<td><strong>manifest</strong></td>
+<td>服务端对「某渠道当前提供什么」的签名描述（应用、平台、渠道、版本、文件名、大小、SHA-256、下限、说明的哈希）。</td>
+</tr>
+<tr>
+<td><strong>公钥固定</strong></td>
+<td>把服务端的 Ed25519 公钥编译进应用，用 <code>RelhubClientOptions.TrustKey</code> 传给 SDK。这样即使服务端或网络被冒充，伪造的清单也过不了验签。</td>
+</tr>
+</tbody>
+</table>
+<p>SDK 的安全约定（和 Go SDK 完全一致）：</p>
+<ul>
+<li>响应里的 <code>updateAvailable</code>、<code>mandatory</code> 没有签名，<strong>SDK 不采信</strong>，而是用签名过的 manifest 在本地重新计算：<code>UpdateAvailable = manifest.VersionCode &gt; 已安装</code>，<code>Mandatory = UpdateAvailable &amp;&amp; manifest.MinVersionCode &gt; 已安装</code>。</li>
+<li>SDK 会核对 manifest 里的 app/platform/channel 与你请求的一致，防止拿别的应用的合法签名来冒充。</li>
+<li>下载 URL 一律用「你配置的 base URL + manifest 推出的路径」，不使用服务端发来的任意 URL。</li>
+</ul>
+<h3 id="怎么得到当前安装版本的-versioncode">怎么得到「当前安装版本的 versionCode」</h3>
+<p>在 Windows 等非 Android 平台，发布时只写版本名（<code>relhub publish -version 1.6.1</code>，不写 <code>-code</code>），服务端会按 <code>主×10000 + 次×100 + 补丁</code> 推导 versionCode。应用端用同一个规则从自己的程序集版本算出来：</p>
+<pre><code class="language-csharp">var v = System.Reflection.Assembly.GetEntryAssembly()!.GetName().Version!;
+long installed = Identifiers.VersionCodeFromName($&quot;{v.Major}.{v.Minor}.{v.Build}&quot;); // 1.6.1.0 -&gt; 10601
+</code></pre>
+<p>NightDesk 的 <code>&lt;Version&gt;1.3.1&lt;/Version&gt;</code> 就会得到 10301。版本号的次版本和补丁都必须小于 100。</p>
+<hr>
+<h2 id="4-创建客户端">4. 创建客户端</h2>
+<pre><code class="language-csharp">var options = new RelhubClientOptions { UserAgent = &quot;NightDesk/1.3.1&quot; }.TrustKey(PinnedKey);
+using var client = new RelhubClient(&quot;https://release.moonl.cloud&quot;, options);
+</code></pre>
+<p><code>baseUrl</code> 是服务地址加上反向代理的路径前缀；末尾斜杠会被去掉；不是 <code>http(s)</code> 的绝对地址抛 <code>ArgumentException</code>。</p>
+<table>
+<thead>
+<tr>
+<th><code>RelhubClientOptions</code> 属性</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>TrustKey(string base64)</code> / <code>TrustedKeys</code></td>
+<td>固定签名公钥。设置后，SDK 交出的每个 manifest 都已验签。<strong>强烈建议。</strong> 不设置则只校验清单格式和包的 SHA-256，只能防损坏，防不了被冒充的服务端。可固定多个，用于密钥轮换期间。</td>
+</tr>
+<tr>
+<td><code>Token</code></td>
+<td>写操作（发布、promote、yank、管理）用的 Bearer token。纯更新检查的应用不要带 token。</td>
+</tr>
+<tr>
+<td><code>HttpClient</code></td>
+<td>自定义 <code>HttpClient</code>（代理、TLS、<code>IHttpClientFactory</code>）。SDK 不会 <code>Dispose</code> 它。见下面的超时说明。</td>
+</tr>
+<tr>
+<td><code>UserAgent</code></td>
+<td>默认 <code>relhub-csharp/1</code>，建议填「应用名/版本」，便于看服务端日志。</td>
+</tr>
+<tr>
+<td><code>RetryPauseMin</code> / <code>RetryPauseMax</code></td>
+<td><code>WatchLoopAsync</code> 网络出错后的重试间隔：从 <code>Min</code> 起翻倍到 <code>Max</code>，默认 1 秒到 1 分钟。</td>
+</tr>
+</tbody>
+</table>
+<p>辅助函数：</p>
+<ul>
+<li><code>RelhubKeys.Parse(string base64)</code>：把文本公钥解码成 32 字节；格式不对抛 <code>FormatException</code>。</li>
+<li><code>RelhubKeys.KeyId(byte[] publicKey)</code>：算出 <code>keyId</code>（SHA-256 前 8 字节的十六进制），可与 manifest 的 <code>KeyId</code> 对照。</li>
+<li><code>client.BaseUrl</code>：规范化后的服务地址。</li>
+</ul>
+<h3 id="怎么拿到公钥">怎么拿到公钥</h3>
+<pre><code class="language-sh">relhub keys
+# KEY ID            ACTIVE  PUBLIC KEY (base64 Ed25519)
+# f5faa9f9858b789f  true    k4thZR+OVYSGAT/9j5F39csgGqTL0t3X6GYdNCmuRI8=
+</code></pre>
+<p>本机这个实例的公钥就是上面这一行。把它写进应用的代码里。<strong>不要在运行时从同一台服务器取公钥</strong>（<code>GetInfoAsync()</code> 能取到，但那样等于没验证）。</p>
+<h3 id="关于-httpclient-与超时">关于 <code>HttpClient</code> 与超时</h3>
+<ul>
+<li>不传 <code>HttpClient</code> 时，SDK 自己创建一个，<code>Timeout</code> 为无限：下载和长轮询的耗时不固定，靠各方法的 <code>CancellationToken</code> 控制。</li>
+<li>传入你自己的 <code>HttpClient</code>（例如来自 <code>IHttpClientFactory</code>，默认 <code>Timeout</code> 是 100 秒）时：SDK 的所有请求都用 <code>ResponseHeadersRead</code>，此时 <code>Timeout</code> 只约束到「收到响应头」为止（我实测过：<code>Timeout</code> 为 1 秒时，响应头立即返回、响应体花 2.5 秒读完，不会超时）。所以只要 <code>Timeout</code> 大于 50 秒（长轮询最长等 50 秒），检查、长轮询和任意大小的下载都不受影响；但<strong>发布</strong>会把整个上传算在内，大包上传请使用没有短超时的 <code>HttpClient</code>。</li>
+<li>在依赖注入里把 <code>RelhubClient</code> 注册成单例即可（它线程安全）。</li>
+</ul>
+<hr>
+<h2 id="5-检查更新-checkasync">5. 检查更新 <code>CheckAsync</code></h2>
+<pre><code class="language-csharp">Task&lt;CheckResult&gt; CheckAsync(Target target, long haveVersionCode, CancellationToken ct = default)
+</code></pre>
+<p><code>haveVersionCode</code> 是当前已安装版本的 versionCode，未知时传 0。返回的 <code>CheckResult</code>：</p>
+<table>
+<thead>
+<tr>
+<th>属性</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>UpdateAvailable</code></td>
+<td>渠道提供的版本比已安装的新（本地重算）。</td>
+</tr>
+<tr>
+<td><code>Mandatory</code></td>
+<td>必须更新：<code>UpdateAvailable</code> 且渠道的 <code>MinVersionCode &gt; 已安装</code>（本地重算）。</td>
+</tr>
+<tr>
+<td><code>Manifest</code></td>
+<td>已验签的清单：<code>VersionCode</code>、<code>VersionName</code>、<code>File</code>、<code>Size</code>、<code>Sha256</code>、<code>MinVersionCode</code>、<code>Notes</code>、<code>PublishedAt</code>、<code>KeyId</code>。</td>
+</tr>
+<tr>
+<td><code>CurrentVersionCode</code></td>
+<td>即你传入的值。</td>
+</tr>
+</tbody>
+</table>
+<p>要点：</p>
+<ul>
+<li>即使没有更新，<code>Manifest</code> 也在，可以用来显示「当前最新是 x.y.z」。</li>
+<li>服务端会按「已安装版本」统计每次检查，所以<strong>每次启动检查一次</strong>就能在 <code>relhub stats</code> 里看到各版本的分布。</li>
+<li>渠道上还没有发布过任何版本、或应用不存在，抛 <code>RelhubException</code>（<code>ErrorCodes.NotFound</code>）。</li>
+<li><code>CheckAsync</code> 不会自动重试；检查更新是「尽力而为」，失败就记录日志、下次再查，不要弹错误打断用户。只有 <code>Mandatory</code> 时才需要持续重试。</li>
+</ul>
+<pre><code class="language-csharp">using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+try
+{
+    var update = await client.CheckAsync(new Target(&quot;nightdesk&quot;, &quot;android&quot;), installed, cts.Token);
+    if (!update.UpdateAvailable)
+    {
+        return; // 已是最新
+    }
+    if (update.Mandatory)
+    {
+        // 强制更新：阻塞界面，必须更新后才能继续使用
+    }
+    else
+    {
+        // 可选更新：展示 update.Manifest.Notes，让用户决定
+    }
+}
+catch (RelhubException e) when (e.Code == ErrorCodes.NotFound)
+{
+    // 还没发布过
+}
+catch (Exception e) when (e is RelhubException or HttpRequestException or OperationCanceledException)
+{
+    // 离线、服务不可用、验签失败……记录日志，下次再查
+}
+</code></pre>
+<hr>
+<h2 id="6-下载-downloadasync">6. 下载 <code>DownloadAsync</code></h2>
+<pre><code class="language-csharp">Task DownloadAsync(Manifest manifest, string destination, DownloadOptions? options = null, CancellationToken ct = default)
+</code></pre>
+<p>把 manifest 描述的安装包下载到 <code>destination</code>。行为：</p>
+<ol>
+<li>先校验 manifest（格式，以及设置了公钥时的签名），不通过就不发任何请求。</li>
+<li>如果 <code>destination</code> 已经存在且大小、SHA-256 都与 manifest 一致，<strong>什么也不做</strong>直接成功（会调一次 <code>Progress(size, size)</code>）。</li>
+<li>下载到 <code>destination + &quot;.part&quot;</code>。若上次中断留下了 <code>.part</code>，用 <code>Range</code> + <code>If-Range: &quot;&lt;sha256&gt;&quot;</code> <strong>续传</strong>；如果这期间服务端文件换了，会从头下载，不会把两个不同的构建拼在一起。</li>
+<li>下载完成后检查大小和 SHA-256；通过才改名到 <code>destination</code>（覆盖旧文件）。因此 <code>destination</code> 要么不存在/是旧文件，要么是完整且已校验的新包，<strong>不会出现半个文件</strong>。</li>
+<li>校验失败：删除 <code>.part</code>，抛 <code>ChecksumException</code>。</li>
+</ol>
+<p><code>DownloadOptions</code>（可不传）：</p>
+<table>
+<thead>
+<tr>
+<th>属性</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Progress</code></td>
+<td><code>Action&lt;long, long&gt;</code>：每收到一块数据回调一次（磁盘上已有的字节数, 总大小）。续传时从非 0 开始。</td>
+</tr>
+<tr>
+<td><code>Retries</code></td>
+<td>遇到网络错误、5xx、429 时，从断点自动重试的次数。<code>0</code> 表示默认 3 次，负数表示不重试。</td>
+</tr>
+<tr>
+<td><code>RetryWait</code></td>
+<td>第一次重试前的等待，之后每次翻倍，默认 1 秒。</td>
+</tr>
+</tbody>
+</table>
+<p>注意：</p>
+<ul>
+<li><strong><code>Progress</code> 在线程池线程上执行，不是 UI 线程。</strong> 更新 UI 请自己切回去（WPF：<code>Dispatcher.InvokeAsync</code>；Avalonia：<code>Dispatcher.UIThread.Post</code>；或在 UI 线程创建 <code>Progress&lt;T&gt;</code> 后传入它的 <code>Report</code>）。回调里不要做耗时操作。</li>
+<li>4xx（例如包已被撤回返回的 404）不会重试，抛 <code>RelhubException</code>。</li>
+<li><code>destination</code> 所在目录必须已存在且可写。</li>
+<li>不要对同一个 <code>destination</code> 并发调用。</li>
+<li>失败或取消后 <code>.part</code> 保留，下一次调用自动续传；想放弃就自己删掉它。</li>
+</ul>
+<pre><code class="language-csharp">try
+{
+    await client.DownloadAsync(manifest, Path.Combine(Path.GetTempPath(), manifest.File), new DownloadOptions
+    {
+        Progress = (done, total) =&gt; Console.Write($&quot;\r{done * 100 / total,3}%&quot;),
+    });
+}
+catch (ChecksumException)
+{
+    // 包与签名清单不符，已丢弃；可以提示「下载文件损坏」，或重新 CheckAsync 后重试
+}
+catch (Exception e) when (e is HttpRequestException or IOException)
+{
+    // 网络问题；.part 保留，稍后重试会续传
+}
+</code></pre>
+<hr>
+<h2 id="7-等待新版本-watchasync--watchloopasync">7. 等待新版本 <code>WatchAsync</code> / <code>WatchLoopAsync</code></h2>
+<p>长轮询：服务端把请求挂住，<strong>一发布新版本就立刻返回</strong>，不需要客户端定时轮询。适合常驻后台的程序（托盘应用、后台服务）。</p>
+<pre><code class="language-csharp">Task&lt;CheckResult?&gt; WatchAsync(Target target, long haveVersionCode, TimeSpan wait, CancellationToken ct = default)
+</code></pre>
+<ul>
+<li>有比已安装更新的版本：立即返回（已验签，字段同 <code>CheckAsync</code>）。</li>
+<li>等满 <code>wait</code>（最长 50 秒，<code>TimeSpan.Zero</code> 表示取最大值）仍没有：返回 <code>null</code>，请再调用一次。</li>
+<li>渠道上还没有发布过任何版本时，不报错，继续等；应用不存在则抛 <code>NotFound</code>。</li>
+<li>服务端同时最多挂 64 个等待者，超出返回 <code>unavailable</code>。</li>
+</ul>
+<pre><code class="language-csharp">IAsyncEnumerable&lt;CheckResult&gt; WatchLoopAsync(Target target, long haveVersionCode, CancellationToken ct = default)
+</code></pre>
+<p>循环调用 <code>WatchAsync</code>，每出现一个更新的版本就产出一项，并把基准版本推进到该版本继续等。用 <code>await foreach</code> 消费：</p>
+<pre><code class="language-csharp">await foreach (var update in client.WatchLoopAsync(new Target(&quot;nightdesk&quot;, &quot;win-x64&quot;, &quot;beta&quot;), installed, ct))
+{
+    Console.WriteLine($&quot;{update.Manifest!.VersionName} 刚发布（强制: {update.Mandatory}）&quot;);
+    // break; 即可离开循环
+}
+</code></pre>
+<ul>
+<li>网络错误、<code>unavailable</code>：按 <code>RetryPauseMin/Max</code> 退避后自动重试，不会抛出。</li>
+<li>协议错误（应用不存在、验签失败等）：抛 <code>RelhubException</code>，循环结束。</li>
+<li>取消 <code>ct</code>（或 <code>break</code>）：以 <code>OperationCanceledException</code> 结束，<strong>即使取消时恰好发生网络错误也是如此</strong>。</li>
+</ul>
+<h3 id="一个不依赖-ui-框架的后台更新器">一个不依赖 UI 框架的后台更新器</h3>
+<p>文档里的所有代码都放在 <code>DocumentationExamples.cs</code> 里随库一起编译，下面这个更新器还对着真实服务端测试过（发布后触发事件、<code>DisposeAsync</code> 不用等长轮询结束）：</p>
+<pre><code class="language-csharp">public sealed class BackgroundUpdater : IAsyncDisposable
+{
+    private readonly RelhubClient _client;
+    private readonly Target _target;
+    private readonly long _installed;
+    private readonly CancellationTokenSource _stop = new();
+    private Task _loop = Task.CompletedTask;
+
+    public BackgroundUpdater(string baseUrl, string publicKey, Target target, long installedVersionCode, string userAgent)
+    {
+        _client = new RelhubClient(baseUrl, new RelhubClientOptions { UserAgent = userAgent }.TrustKey(publicKey));
+        _target = target;
+        _installed = installedVersionCode;
+    }
+
+    public event Action&lt;CheckResult&gt;? UpdateFound;          // 在线程池线程上触发
+    public event Action&lt;RelhubException&gt;? Failed;           // 协议错误导致循环结束
+
+    public void Start() =&gt; _loop = Task.Run(RunAsync);
+
+    private async Task RunAsync()
+    {
+        try
+        {
+            await foreach (var update in _client.WatchLoopAsync(_target, _installed, _stop.Token))
+            {
+                UpdateFound?.Invoke(update);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (RelhubException e) { Failed?.Invoke(e); }
+    }
+
+    public Task DownloadAsync(CheckResult update, string destination, Action&lt;long, long&gt;? progress = null, CancellationToken ct = default)
+        =&gt; _client.DownloadAsync(update.Manifest!, destination, new DownloadOptions { Progress = progress }, ct);
+
+    public async ValueTask DisposeAsync()
+    {
+        _stop.Cancel();
+        await _loop.ConfigureAwait(false);
+        _stop.Dispose();
+        _client.Dispose();
+    }
+}
+</code></pre>
+<hr>
+<h2 id="8-查询">8. 查询</h2>
+<pre><code class="language-csharp">Task&lt;ServerInfo&gt; GetInfoAsync(ct)                         // 服务名、API 版本、公钥列表
+Task&lt;Manifest&gt; GetLatestAsync(Target, ct)                 // 渠道当前版本的已验签清单（不计入「检查」统计）
+Task&lt;IReadOnlyList&lt;App&gt;&gt; GetAppsAsync(ct)                 // 所有应用及各平台各渠道的当前版本
+Task&lt;App&gt; GetAppAsync(string app, ct)
+Task&lt;ReleasePage&gt; ListReleasesAsync(string app, string platform, int limit = 0, long before = 0, bool includeYanked = false, ct)
+</code></pre>
+<p><code>ListReleasesAsync</code> 按 versionCode 倒序分页，<code>Next != 0</code> 时把它作为下一页的 <code>before</code>：</p>
+<pre><code class="language-csharp">long before = 0;
+do
+{
+    var page = await client.ListReleasesAsync(&quot;nightdesk&quot;, &quot;android&quot;, limit: 50, before: before);
+    foreach (var r in page.Releases)
+    {
+        Console.WriteLine($&quot;{r.VersionCode} {r.VersionName} {r.Size}&quot;);
+    }
+    before = page.Next;
+} while (before != 0);
+</code></pre>
+<blockquote>
+<p><code>GetInfoAsync</code> 返回的公钥只取决于网络连接是否可信，不能用来代替内置的固定公钥。</p>
+</blockquote>
+<hr>
+<h2 id="9-发布-publishasync">9. 发布 <code>PublishAsync</code></h2>
+<p>需要 token：管理员 token，或者限定到该应用的 token（<code>relhub token create -app nightdesk</code>，CI 推荐用后者）。</p>
+<pre><code class="language-csharp">using var client = new RelhubClient(baseUrl, new RelhubClientOptions { Token = Environment.GetEnvironmentVariable(&quot;RELHUB_TOKEN&quot;) }.TrustKey(PinnedKey));
+var result = await client.PublishAsync(new PublishRequest
+{
+    App = &quot;nightdesk&quot;,
+    Platform = &quot;win-x64&quot;,
+    VersionCode = Identifiers.VersionCodeFromName(&quot;1.7.0&quot;), // 10700
+    VersionName = &quot;1.7.0&quot;,
+    Notes = &quot;修复鼠标问题&quot;,
+    Path = &quot;dist/nightdesk.zip&quot;,
+    Progress = sent =&gt; Console.Write($&quot;\r已上传 {sent} 字节&quot;),
+});
+</code></pre>
+<p><code>PublishRequest</code> 属性：</p>
+<table>
+<thead>
+<tr>
+<th>属性</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>App</code>、<code>Platform</code></td>
+<td>必填。应用必须已创建（<code>relhub app create</code>）。</td>
+</tr>
+<tr>
+<td><code>VersionCode</code></td>
+<td>必填，必须<strong>大于</strong>该 platform 上已有的最大 versionCode（包括已撤回的），否则 <code>conflict</code>。Android 必须等于 APK 的 <code>versionCode</code>。</td>
+</tr>
+<tr>
+<td><code>VersionName</code></td>
+<td>必填，展示用。</td>
+</tr>
+<tr>
+<td><code>Notes</code></td>
+<td>更新说明，最长 8192 字节（UTF-8）。</td>
+</tr>
+<tr>
+<td><code>Channel</code></td>
+<td>发布到哪个渠道，空表示 <code>stable</code>。渠道不存在会自动创建。</td>
+</tr>
+<tr>
+<td><code>NoChannel</code></td>
+<td><code>true</code>：只上传，不上线到任何渠道（之后用 <code>PromoteAsync</code> 上线）。</td>
+</tr>
+<tr>
+<td><code>MinVersionCode</code></td>
+<td>大于 0：同时把渠道的强制更新下限设为该值，必须不大于本次的 <code>VersionCode</code>。</td>
+</tr>
+<tr>
+<td><code>Force</code></td>
+<td><code>true</code>：把本次发布设为下限，等价于 <code>MinVersionCode = VersionCode</code>。</td>
+</tr>
+<tr>
+<td><code>Path</code></td>
+<td>安装包路径。SDK 先算 SHA-256 并随请求发送，服务端收完后核对，不一致则拒绝。</td>
+</tr>
+<tr>
+<td><code>Content</code> + <code>FileName</code></td>
+<td>不是磁盘文件时的替代（内存流、管道）。流读到结尾，不会被 <code>Dispose</code>。没有 <code>FileName</code> 时记为 <code>package.bin</code>。</td>
+</tr>
+<tr>
+<td><code>StoredName</code></td>
+<td>在服务端保存和下载时使用的文件名，默认是上传的文件名。需匹配 <code>^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$</code>。</td>
+</tr>
+<tr>
+<td><code>Sha256</code></td>
+<td>期望的摘要（小写十六进制）；用 <code>Path</code> 时留空即可自动计算。</td>
+</tr>
+<tr>
+<td><code>Progress</code></td>
+<td><code>Action&lt;long&gt;</code>：已发送的字节数。</td>
+</tr>
+<tr>
+<td><code>SkipPreflight</code></td>
+<td>关闭上传前的预检。</td>
+</tr>
+</tbody>
+</table>
+<p>行为：</p>
+<ul>
+<li><strong>流式上传</strong>，包不会整个读进内存（受服务端 <code>-max-size</code> 限制，本机默认 2 GiB，超了返回 <code>too_large</code>）。</li>
+<li><strong>预检</strong>：上传前先做几个很小的请求（确认 token 能操作该应用、versionCode 是否已被占用），把「token 错、应用不存在、版本号没递增」这类问题在传输前就报出来。同时请求头带 <code>Expect: 100-continue</code>，服务端拒绝时包体根本不会发出。</li>
+<li><strong>上传失败后会查明原因</strong>：如果服务端在上传中途拒绝并断开连接（客户端只会看到 <code>Broken pipe</code> 之类），SDK 会再做一次预检；能查到明确原因（版本号已被占用、token 无效等）就抛对应的 <code>RelhubException</code>，查不到才保留原始的网络异常。这条路径对着真实 Go 服务端测过（8 MB 的包、<code>SkipPreflight = true</code>）。</li>
+<li>返回的 <code>Release</code> 是入库的记录，<code>Manifest</code> 是已签名清单（<code>NoChannel</code> 时为 <code>null</code>）；设置了公钥时会验签。</li>
+<li>发布是原子的，且不可修改。发错了：<code>YankAsync</code> 撤回，再发一个更高 versionCode 的修复版。</li>
+<li>上传期间 <code>HttpClient.Timeout</code> 会计入（见第 4 节）。</li>
+</ul>
+<pre><code class="language-csharp">catch (RelhubException e) when (e.Code == ErrorCodes.Conflict)
+{
+    // versionCode 没有比已发布的更大
+}
+catch (RelhubException e) when (e.Code is ErrorCodes.Unauthorized or ErrorCodes.Forbidden)
+{
+    // token 缺失、已吊销，或没有权限操作这个应用
+}
+</code></pre>
+<p>灰度与回滚：</p>
+<pre><code class="language-csharp">// 先发 beta：stable 用户看不到
+await admin.PublishAsync(new PublishRequest { App = &quot;nightdesk&quot;, Platform = &quot;win-x64&quot;, VersionCode = 10700, VersionName = &quot;1.7.0-rc1&quot;, Channel = &quot;beta&quot;, Path = &quot;nightdesk.zip&quot; });
+
+// 验证后把 stable 指过去（只移动指针，不复制文件）
+var manifest = await admin.PromoteAsync(new PromoteParams { App = &quot;nightdesk&quot;, Platform = &quot;win-x64&quot;, Channel = &quot;stable&quot;, VersionCode = 10700 });
+
+// 回滚：允许指向更低的版本；再撤回有问题的版本
+await admin.PromoteAsync(new PromoteParams { App = &quot;nightdesk&quot;, Platform = &quot;win-x64&quot;, Channel = &quot;stable&quot;, VersionCode = 10601 });
+await admin.YankAsync(new YankParams { App = &quot;nightdesk&quot;, Platform = &quot;win-x64&quot;, VersionCode = 10700, Reason = &quot;启动崩溃&quot; });
+</code></pre>
+<hr>
+<h2 id="10-管理接口">10. 管理接口</h2>
+<table>
+<thead>
+<tr>
+<th>方法</th>
+<th>作用</th>
+<th>需要的 token</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>CreateAppAsync(new CreateAppParams { Id, Name, Description })</code></td>
+<td>创建应用</td>
+<td>管理员</td>
+</tr>
+<tr>
+<td><code>UpdateAppAsync(new UpdateAppParams { App, Name, Description })</code></td>
+<td>改名称/描述（<code>null</code> 的字段不变）</td>
+<td>管理员</td>
+</tr>
+<tr>
+<td><code>PromoteAsync(new PromoteParams { App, Platform, Channel, VersionCode, MinVersionCode, Force })</code></td>
+<td>让渠道指向某个已有 release；指向更低的版本即为回退。若下限高于新版本会被自动降到新版本</td>
+<td>应用或管理员</td>
+</tr>
+<tr>
+<td><code>SetMinAsync(new SetMinParams { App, Platform, Channel, MinVersionCode })</code></td>
+<td>修改强制更新下限（0 表示取消）</td>
+<td>应用或管理员</td>
+</tr>
+<tr>
+<td><code>YankAsync(new YankParams { App, Platform, VersionCode, Reason })</code></td>
+<td>撤回 release：之后不能被渠道提供，也不能下载。若某渠道正在提供它，抛 <code>conflict</code>，需先 <code>PromoteAsync</code> 到别的版本</td>
+<td>应用或管理员</td>
+</tr>
+<tr>
+<td><code>UnyankAsync(new YankParams { ... })</code></td>
+<td>恢复被撤回的 release</td>
+<td>应用或管理员</td>
+</tr>
+<tr>
+<td><code>GetStatsAsync(string? app)</code></td>
+<td>下载次数、各已安装版本的检查次数；<code>app</code> 为空表示所有应用</td>
+<td>带 <code>app</code> 时为应用或管理员；不带为管理员</td>
+</tr>
+<tr>
+<td><code>CreateTokenAsync(new CreateTokenParams { Name, Apps, Admin })</code></td>
+<td>签发 token，明文只在返回值的 <code>Token</code> 里出现一次</td>
+<td>管理员</td>
+</tr>
+<tr>
+<td><code>ListTokensAsync()</code> / <code>RevokeTokenAsync(id)</code></td>
+<td>列出 / 吊销 token</td>
+<td>管理员</td>
+</tr>
+</tbody>
+</table>
+<blockquote>
+<p>已经升级到有问题版本的客户端不会被降级：回滚只影响「之后检查更新」的客户端。要让它们换到修复版，需要发布一个 versionCode 更高的新版本。</p>
+</blockquote>
+<hr>
+<h2 id="11-json-rpc-callasync">11. JSON-RPC <code>CallAsync</code></h2>
+<p>REST 能做的操作，JSON-RPC（<code>POST /v1/rpc</code>）都能做。<code>CallAsync</code> 是通用入口：</p>
+<pre><code class="language-csharp">var check = await client.CallAsync&lt;CheckResult&gt;(&quot;update.check&quot;, new CheckParams { App = &quot;nightdesk&quot;, Platform = &quot;android&quot;, VersionCode = 8 });
+var methods = await client.CallAsync&lt;List&lt;MethodInfo&gt;&gt;(&quot;rpc.discover&quot;);   // 所有方法、鉴权级别、参数类型
+</code></pre>
+<ul>
+<li>
+<p>失败时抛 <code>RelhubException</code>，<code>Code</code> 与 REST 一致（来自 JSON-RPC 的 <code>error.data.code</code>）。</p>
+</li>
+<li>
+<p>参数必须是 JSON 对象（record、匿名对象、字典都行）；<code>null</code> 的属性不会发送；没有参数就不传。</p>
+</li>
+<li>
+<p><strong><code>CallAsync</code> 返回的是服务端原话，不验签、不重算 <code>UpdateAvailable</code>。</strong> 更新流程请用 <code>CheckAsync</code> / <code>WatchAsync</code> / <code>GetLatestAsync</code> / <code>DownloadAsync</code>。上面例子里拿到的 <code>check.Manifest</code> 需要你自己 <code>Verify</code>：</p>
+<pre><code class="language-csharp">check!.Manifest!.Verify(new[] { RelhubKeys.Parse(PinnedKey) });
+</code></pre>
+</li>
+<li>
+<p>一次只发一个调用；批量和 notification 请直接 POST（见 <a href="docs/REST-API#json-rpc">REST-API</a>）。</p>
+</li>
+<li>
+<p>不能用来上传安装包：RPC 请求体上限 1 MiB，包只能走 <code>PublishAsync</code>。</p>
+</li>
+</ul>
+<hr>
+<h2 id="12-错误处理">12. 错误处理</h2>
+<p>服务端报告的错误都是 <code>RelhubException</code>：</p>
+<table>
+<thead>
+<tr>
+<th>属性</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Code</code></td>
+<td><code>ErrorCodes</code> 里的一个常量</td>
+</tr>
+<tr>
+<td><code>ServerMessage</code></td>
+<td>不带前缀的消息</td>
+</tr>
+<tr>
+<td><code>Message</code></td>
+<td><code>&quot;code: message&quot;</code></td>
+</tr>
+<tr>
+<td><code>HttpStatus</code></td>
+<td>HTTP 状态码（本地产生的错误为 <code>null</code>）</td>
+</tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr>
+<th><code>ErrorCodes</code></th>
+<th>HTTP</th>
+<th>常见原因</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>InvalidArgument</code></td>
+<td>400</td>
+<td>参数不合法；<strong>签名不是来自受信任的公钥</strong>；manifest 不是你请求的 app/platform/channel；manifest 格式不对</td>
+</tr>
+<tr>
+<td><code>Unauthorized</code></td>
+<td>401</td>
+<td>缺少或无效的 token</td>
+</tr>
+<tr>
+<td><code>Forbidden</code></td>
+<td>403</td>
+<td>token 不能操作这个应用，或该操作需要管理员</td>
+</tr>
+<tr>
+<td><code>&quot;app_delisted&quot;</code></td>
+<td>403</td>
+<td>应用已被管理员下架；匿名的检查、下载都会被拒（用 <code>e.Code == &quot;app_delisted&quot;</code> 判断，见 <a href="docs/Errors">错误码</a>）</td>
+</tr>
+<tr>
+<td><code>NotFound</code></td>
+<td>404</td>
+<td>应用/平台/渠道/版本不存在，或还没发布；下载的包已被撤回</td>
+</tr>
+<tr>
+<td><code>Conflict</code></td>
+<td>409</td>
+<td>versionCode 没有比已发布的更大；撤回仍被渠道提供的版本；promote 已撤回的版本</td>
+</tr>
+<tr>
+<td><code>TooLarge</code></td>
+<td>413</td>
+<td>安装包超过服务端限制</td>
+</tr>
+<tr>
+<td><code>Unavailable</code></td>
+<td>503</td>
+<td>太多客户端在等待；服务端暂时不可用（含代理返回的 502/504）</td>
+</tr>
+<tr>
+<td><code>Internal</code></td>
+<td>500</td>
+<td>服务端错误；或收到了读不懂的响应（例如被登录页拦截）</td>
+</tr>
+</tbody>
+</table>
+<p>其他异常：</p>
+<ul>
+<li><code>ChecksumException</code>：下载的包与 manifest 的大小/SHA-256 不符，或服务端提供的是另一个构建。</li>
+<li><code>OperationCanceledException</code>：你的 <code>CancellationToken</code> 取消了。</li>
+<li><code>HttpRequestException</code> / <code>IOException</code>：网络问题。<code>DownloadAsync</code> 和 <code>WatchLoopAsync</code> 会自动重试，<code>CheckAsync</code> 等单次调用不会，由你决定。</li>
+</ul>
+<hr>
+<h2 id="13-集成方案">13. 集成方案</h2>
+<h3 id="131-wpf--winforms-桌面应用">13.1 WPF / WinForms 桌面应用</h3>
+<p>推荐流程：启动后在后台常驻上面的 <code>BackgroundUpdater</code>（或每隔数小时 <code>CheckAsync</code> 一次）；发现更新后切回 UI 线程提示用户；用户确认（强制更新则直接）后下载、替换、重启。</p>
+<pre><code class="language-csharp">// WPF 片段（依赖 WPF，未在本仓库编译）
+var updater = new BackgroundUpdater(ReleaseUrl, PinnedKey, new Target(&quot;nightdesk&quot;, &quot;win-x64&quot;), installed, &quot;NightDesk/&quot; + Version);
+updater.UpdateFound += update =&gt; Application.Current.Dispatcher.InvokeAsync(async () =&gt;
+{
+    if (!update.Mandatory &amp;&amp; MessageBox.Show($&quot;发现新版本 {update.Manifest!.VersionName}，现在更新？&quot;, &quot;更新&quot;, MessageBoxButton.YesNo) != MessageBoxResult.Yes)
+    {
+        return;
+    }
+    var zip = Path.Combine(Path.GetTempPath(), update.Manifest!.File);
+    await updater.DownloadAsync(update, zip, (done, total) =&gt; Application.Current.Dispatcher.InvokeAsync(() =&gt; progress.Value = done * 100.0 / total));
+    ApplyUpdateAndRestart(zip);
+});
+updater.Start();
+</code></pre>
+<p>替换自身文件的通用做法（<strong>这段代码能编译，但没有在 Windows 实机运行过</strong>）：运行中的 exe 不能被删除或覆盖，但可以被改名。先把正在运行的 <code>app.exe</code> 改名为 <code>app.exe.old</code>，把新文件放到位，再启动新进程并退出旧进程；下次启动时清理 <code>*.old</code>。</p>
+<pre><code class="language-csharp">public static void ReplaceRunningExecutable(string runningExe, string newExe)
+{
+    var old = runningExe + &quot;.old&quot;;
+    if (File.Exists(old))
+    {
+        File.Delete(old); // 上一次更新留下的
+    }
+    File.Move(runningExe, old);
+    File.Move(newExe, runningExe);
+    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(runningExe) { UseShellExecute = true });
+    Environment.Exit(0);
+}
+</code></pre>
+<p>下载到的是 zip 时，应先解压到临时目录并整体就位，避免更新到一半。</p>
+<h3 id="132-强制更新的界面处理">13.2 强制更新的界面处理</h3>
+<p><code>update.Mandatory == true</code> 时：</p>
+<ol>
+<li>展示「必须更新」界面，不允许进入主功能。</li>
+<li>下载失败不要让用户困在无出口的界面：显示重试按钮和错误原因，<code>DownloadAsync</code> 会自动续传。</li>
+<li>离线时 <code>CheckAsync</code> 会失败，此时是否放行由你的产品决定：强制更新信息只来自服务端，SDK 无法知道「这个客户端是否已经过期」。</li>
+</ol>
+<h3 id="133-avaloniamauiandroid">13.3 Avalonia、MAUI、Android</h3>
+<ul>
+<li><strong>Avalonia</strong>（桌面）：和 WPF 相同，把 UI 线程切换换成 <code>Dispatcher.UIThread.Post</code>。库只依赖基础类库，不依赖任何 UI 框架。</li>
+<li><strong>.NET MAUI / Android</strong>：库本身只用基础类库，面向 <code>net8.0</code>；<strong>我没有在 Android 目标上编译或运行过它</strong>，使用前请自行验证。Android 的 <code>versionCode</code> 必须等于 APK 里的 <code>versionCode</code>，下载后交给 <code>PackageInstaller</code> 安装，系统安装器还会强制要求新旧 APK 的签名证书一致，这是服务器之外的另一层保护。</li>
+<li>纯 Go 或 Kotlin 的 Android 应用请看 <a href="docs/Go-SDK#133-android">Go-SDK 13.3</a>。</li>
+</ul>
+<h3 id="134-控制台工具--后台服务">13.4 控制台工具 / 后台服务</h3>
+<p>和桌面应用类似，把 <code>BackgroundUpdater</code> 放进你的 <code>BackgroundService</code>（<code>Microsoft.Extensions.Hosting</code>）或常驻循环。只想在脚本里判断有没有更新，可以用 CLI：</p>
+<pre><code class="language-sh">relhub check -url https://release.moonl.cloud -keys &lt;公钥&gt; -app nightdesk -platform win-x64 -code 10601
+echo $?    # 0 已是最新，10 有可选更新，20 有强制更新
+</code></pre>
+<h3 id="135-ci-自动发布">13.5 CI 自动发布</h3>
+<p>在流水线最后一步调用 <code>PublishAsync</code>（见第 9 节），或者不写 C# 直接用一条 curl / <code>relhub publish</code>（见 <a href="docs/Publish-CI">CI 自动发布</a>）。给 CI 单独签发只能操作该应用的 token（<code>relhub token create -name ci -app nightdesk</code>），不要把管理员 token 放进 CI。</p>
+<hr>
+<h2 id="14-测试与验证">14. 测试与验证</h2>
+<p>所有检查一条命令：</p>
+<pre><code class="language-sh">sdk/csharp/test.sh
+</code></pre>
+<p>它会：</p>
+<ol>
+<li>为 <code>net8.0</code> 和 <code>net10.0</code> 构建库（警告即错误）。</li>
+<li>运行 190 个测试（见下）。</li>
+<li>起一个一次性的 <code>relhub</code>（随机回环端口、临时数据目录），用 <code>samples/SelfUpdate</code> 走一遍「已最新、有更新、错误公钥被拒、<code>--watch</code> 等到强制更新」。</li>
+<li>打包 <code>.nupkg</code>，从本地文件夹源还原并运行一个消费者项目。</li>
+</ol>
+<p>整个过程不联网：测试框架取自本机 <code>~/.nuget/packages</code> 缓存（xunit 2.9.3、Microsoft.NET.Test.Sdk 18.0.1、xunit.runner.visualstudio 3.1.5，本机都已有），不安装任何东西，也不会碰线上服务。在没有这些缓存的机器上，第一次还原会从 nuget.org 下载它们。</p>
+<p>测试分三层：</p>
+<table>
+<thead>
+<tr>
+<th>层</th>
+<th>内容</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Ed25519 向量</td>
+<td>用 Go 的 <code>crypto/ed25519</code> 生成的签名（含 RFC 8032 的 1–3 号向量，其中第 1 号的公钥生成时与 RFC 对照过）：全部通过；改任意一个签名字节、改消息、换公钥、S+L 可延展签名、错误长度、非点/非规范公钥都被拒绝。向量由 <code>sdk/csharp/tools/genvectors</code> 确定性生成。</td>
+</tr>
+<tr>
+<td>客户端逻辑</td>
+<td>假的 HTTP 传输：不信服务端布尔值、篡改的清单、别的应用的合法签名、续传（<code>Range</code>/<code>If-Range</code>）、断线重试、损坏包丢弃、错误体映射、watch 循环的重试与取消（含 200 轮取消竞态压力测试）、发布的表单字段顺序等。</td>
+</tr>
+<tr>
+<td>与真实服务端互通</td>
+<td>起 Go 的 <code>relhub</code>：发布、检查、下载、Unicode 说明和版本名的签名、超过 32 位的 versionCode、渠道、promote/回滚/强制更新、撤回、令牌权限、watch、JSON-RPC、统计、上传中途被拒时的错误诊断。</td>
+</tr>
+</tbody>
+</table>
+<p>单独运行测试：</p>
+<pre><code class="language-sh">cd sdk/csharp
+dotnet test tests/Relhub.Client.Tests                  # 需要 go（自动构建 relhub），或设置 RELHUB_BIN 指向 relhub 二进制
+RELHUB_BIN=$HOME/.local/bin/relhub dotnet test tests/Relhub.Client.Tests
+</code></pre>
+<blockquote>
+<p>互通测试只用临时目录和随机回环端口启动自己的 <code>relhub</code>，<strong>不会</strong>对线上实例发布任何东西。测试你自己的集成时也请这样做：发布不可修改，versionCode 只能递增（见 <a href="docs/Go-SDK#14-%E6%B5%8B%E8%AF%95%E4%BD%A0%E7%9A%84%E9%9B%86%E6%88%90">Go-SDK 第 14 节</a>）。</p>
+</blockquote>
+<hr>
+<h2 id="15-排障">15. 排障</h2>
+<table>
+<thead>
+<tr>
+<th>现象</th>
+<th>原因与处理</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>invalid_argument: signature is not from a trusted release key</code></td>
+<td>内置的公钥与服务端当前/历史密钥都对不上。确认用的是 <code>relhub keys</code> 里的公钥；若做过密钥轮换，应用里要同时固定新旧公钥（见 docs/OPERATIONS.md）。</td>
+</tr>
+<tr>
+<td><code>not_found</code></td>
+<td>应用 id、platform 或 channel 拼写不对；或还没发布过。用 <code>relhub list -app &lt;id&gt;</code> 看实际有什么。</td>
+</tr>
+<tr>
+<td>所有请求都 <code>not_found</code>，连 <code>GetInfoAsync</code> 都失败</td>
+<td><code>baseUrl</code> 写错了。应是 <code>https://release.moonl.cloud</code>，末尾不要带 <code>/v1</code>；服务挂在反向代理的子路径下时要带上那段前缀。</td>
+</tr>
+<tr>
+<td><code>internal: unreadable answer</code></td>
+<td>响应不是 JSON：多半是 <code>baseUrl</code> 指到了别的服务，或被代理/登录页拦截。</td>
+</tr>
+<tr>
+<td><code>conflict: versionCode N is not higher than the published M</code></td>
+<td>发布时 versionCode 必须大于该平台已有的最大值（包括已撤回的）。</td>
+</tr>
+<tr>
+<td>发布时 <code>unauthorized</code> / <code>forbidden</code></td>
+<td>token 缺失、已吊销，或是限定了别的应用的 token。</td>
+</tr>
+<tr>
+<td>发布大文件时 <code>HttpRequestException</code>/<code>TaskCanceledException</code></td>
+<td>你传入的 <code>HttpClient</code> 有较短的 <code>Timeout</code>（<code>IHttpClientFactory</code> 默认 100 秒），上传耗时超过了它；改用不限时的 <code>HttpClient</code>。</td>
+</tr>
+<tr>
+<td><code>ChecksumException</code></td>
+<td>包与签名清单不符，可能是传输损坏或服务端文件被动过；<code>relhub verify</code> 可在服务端离线检查数据目录。</td>
+</tr>
+<tr>
+<td>一直提示有更新</td>
+<td>传给 <code>CheckAsync</code> 的已安装 versionCode 不对（例如写死了常量，或没按第 3 节的规则从程序集版本算）。</td>
+</tr>
+<tr>
+<td>UI 更新进度时报「跨线程操作」</td>
+<td><code>Progress</code> 在线程池线程上执行，需要切回 UI 线程。</td>
+</tr>
+<tr>
+<td><code>dotnet test</code> 报找不到 relhub</td>
+<td>没有 <code>go</code> 也没有设置 <code>RELHUB_BIN</code>；见第 14 节。</td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2 id="16-api-速查与-go-对照">16. API 速查与 Go 对照</h2>
+<pre><code class="language-csharp">// 创建
+new RelhubClient(string baseUrl, RelhubClientOptions? options = null)   // IDisposable，线程安全
+new RelhubClientOptions { Token, HttpClient, UserAgent, RetryPauseMin, RetryPauseMax }.TrustKey(base64)
+readonly record struct Target(string App, string Platform, string? Channel = null)
+
+// 读（无需 token）
+Task&lt;ServerInfo&gt;                  GetInfoAsync(ct)
+Task&lt;CheckResult&gt;                 CheckAsync(Target, long have, ct)
+Task&lt;CheckResult?&gt;                WatchAsync(Target, long have, TimeSpan wait, ct)          // 超时返回 null
+IAsyncEnumerable&lt;CheckResult&gt;     WatchLoopAsync(Target, long have, ct)
+Task&lt;Manifest&gt;                    GetLatestAsync(Target, ct)
+Task&lt;IReadOnlyList&lt;App&gt;&gt;          GetAppsAsync(ct)
+Task&lt;App&gt;                         GetAppAsync(string app, ct)
+Task&lt;ReleasePage&gt;                 ListReleasesAsync(string app, string platform, int limit = 0, long before = 0, bool includeYanked = false, ct)
+Task                              DownloadAsync(Manifest, string destination, DownloadOptions? = null, ct)
+
+// 写（需要 token）
+Task&lt;PublishResult&gt;               PublishAsync(PublishRequest, ct)
+Task&lt;App&gt;  CreateAppAsync / UpdateAppAsync
+Task&lt;Manifest&gt; PromoteAsync / SetMinAsync
+Task&lt;Release&gt;  YankAsync / UnyankAsync
+Task&lt;StatsResult&gt; GetStatsAsync(string? app = null, ct)
+Task&lt;CreateTokenResult&gt; CreateTokenAsync;  Task&lt;IReadOnlyList&lt;TokenInfo&gt;&gt; ListTokensAsync;  Task RevokeTokenAsync(string id)
+
+// 通用
+Task&lt;TResult?&gt; CallAsync&lt;TResult&gt;(string method, object? parameters = null, ct)
+
+// 辅助
+RelhubKeys.Parse(base64) / KeyId(publicKey)
+Identifiers.VersionCodeFromName(&quot;1.6.1&quot;)  // 10601
+Manifest.Verify(IEnumerable&lt;byte[]&gt;) / Validate() / IsMandatoryFor(long) / DownloadPath
+</code></pre>
+<p>与 Go SDK（<code>relclient</code>）的对照：</p>
+<table>
+<thead>
+<tr>
+<th>Go</th>
+<th>C#</th>
+<th>差异</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>relclient.New(url, opts...)</code></td>
+<td><code>new RelhubClient(url, options)</code></td>
+<td>选项集中在 <code>RelhubClientOptions</code></td>
+</tr>
+<tr>
+<td><code>WithTrustedKeys</code> / <code>ParseTrustedKeys</code></td>
+<td><code>TrustKey</code> / <code>RelhubKeys.Parse</code></td>
+<td></td>
+</tr>
+<tr>
+<td><code>Check</code> / <code>Watch</code> / <code>Latest</code></td>
+<td><code>CheckAsync</code> / <code>WatchAsync</code> / <code>GetLatestAsync</code></td>
+<td>全部异步，带 <code>CancellationToken</code></td>
+</tr>
+<tr>
+<td><code>WatchLoop(ctx, t, have, fn)</code></td>
+<td><code>WatchLoopAsync(...)</code> 返回 <code>IAsyncEnumerable</code></td>
+<td>用 <code>await foreach</code>，<code>break</code> 即停止，不需要回调和哨兵错误</td>
+</tr>
+<tr>
+<td><code>Download(ctx, m, dest, *DownloadOptions)</code></td>
+<td><code>DownloadAsync(m, dest, DownloadOptions?)</code></td>
+<td>校验失败抛 <code>ChecksumException</code>（Go 是 <code>ErrChecksum</code>）</td>
+</tr>
+<tr>
+<td><code>Publish</code></td>
+<td><code>PublishAsync</code></td>
+<td>C# 额外：上传中途失败后会重新预检以查明原因</td>
+</tr>
+<tr>
+<td>返回 <code>*relproto.Error</code></td>
+<td>抛 <code>RelhubException</code></td>
+<td><code>Code</code> 常量相同</td>
+</tr>
+<tr>
+<td><code>Call(ctx, method, params, &amp;result)</code></td>
+<td><code>CallAsync&lt;T&gt;(method, params)</code></td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2 id="17-实现说明与限制">17. 实现说明与限制</h2>
+<ul>
+<li><strong>Ed25519 验签是自己实现的</strong>（RFC 8032 §5.1.7，<code>BigInteger</code> 上的扩展坐标算术）。它只验签，不签名，处理的都是公开数据，所以不是常数时间。行为与 Go 的 <code>crypto/ed25519</code> 对齐：<code>S</code> 必须小于群的阶、重算出的 <code>R</code> 必须与签名里的 <code>R</code> 逐字节一致；非规范编码的公钥会被拒绝（比 Go 更严，对服务端生成的密钥没有影响）。一次验签约 6 ms（Release，预热后）。</li>
+<li>标识符校验用 <code>\A…\z</code> 而不是 <code>^…$</code>：在 .NET 里 <code>$</code> 还会匹配结尾换行之前的位置，会让 <code>&quot;nightdesk\n&quot;</code> 通过校验并污染签名载荷。测试里专门覆盖了这一点，也覆盖了 <code>\d</code> 会匹配其他文字的数字。版本名和说明的长度按 UTF-8 <strong>字节</strong>计，与服务端一致。</li>
+<li>JSON 用 <code>System.Text.Json</code> 的反射序列化；服务端新增的字段会被忽略，不会让旧应用出错。<strong>没有验证过裁剪（trimming）或 NativeAOT</strong>，需要的话请自行测试。</li>
+<li>目标框架是 <code>net8.0</code> 与 <code>net10.0</code>；没有为 .NET Framework 或 <code>netstandard2.0</code> 构建。运行时验证只在 .NET 10 上做过（本机只有 .NET 10 运行时），<code>net8.0</code> 目标做了完整编译（零警告）。</li>
+<li>请求都用 <code>ResponseHeadersRead</code>，响应体在读完前不会被整个缓冲（错误体最多读 64 KiB，JSON 答复最多 32 MiB）。</li>
+</ul>

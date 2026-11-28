@@ -1,0 +1,8 @@
+# gitleaks configuration: the default rules plus an allowlist for values that
+# look like secrets but are public by design.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "public Ed25519 release-signing key (served by GET /v1/info; apps pin it)"
+regexes = ['''k4thZR\+OVYSGAT/9j5F39csgGqTL0t3X6GYdNCmuRI8=''']

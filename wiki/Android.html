@@ -1,0 +1,404 @@
+<h1 id="relhub-marketandroid-应用市场">Relhub Market（Android 应用市场）</h1>
+<p>release-publish 的安卓客户端：把服务器上托管的发行包做成一个可浏览、可安装、<strong>能更新自己</strong>的应用市场。</p>
+<ul>
+<li>Kotlin + Jetpack Compose（Material 3），<code>minSdk 26</code>、<code>compileSdk 35</code>、JDK 17，工程在 <code>android/</code>。</li>
+<li>只读：服务器的读接口本来就开放，所以这个应用里没有任何 token。</li>
+<li>每个清单都用<strong>钉住的 Ed25519 公钥</strong>验签（纯 Kotlin 实现，API 26+ 可用），每个包都按清单核对大小和 SHA-256，之后才交给系统安装器。</li>
+<li>自更新走同一条管线：<code>relhub-market</code> 这个 app id 在同一个服务器上，检出、验签、下载、校验、安装。</li>
+</ul>
+<blockquote>
+<p>本文件是协议与实现的权威说明；工程内的英文简版见 <code>android/README.md</code>。</p>
+</blockquote>
+<hr>
+<h2 id="1-它解决什么">1. 它解决什么</h2>
+<p>服务器（<code>README.md</code>）负责托管和签名，Go/C# SDK 负责让应用自己更新。手机上没有控制台，装一个包还得先找到链接。这个市场补上最后一环：</p>
+<table>
+<thead>
+<tr>
+<th>场景</th>
+<th>做法</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>想看看服务器上都有什么</td>
+<td>列表页读 <code>GET /v1/apps</code>，显示每个应用在当前渠道提供的版本、大小、发布日期</td>
+</tr>
+<tr>
+<td>想在手机上装一个新应用</td>
+<td>详情页读签名清单 → 下载（断点续传）→ 校验 → 系统安装确认</td>
+</tr>
+<tr>
+<td>想回退到一个旧版本</td>
+<td>版本历史列出全部记录（含已撤回），点「安装」下载那个 <code>versionCode</code> 的包</td>
+</tr>
+<tr>
+<td>服务器要求必须升级（<code>minVersionCode</code>）</td>
+<td>列表和详情都标成「强制更新」，市场自己被要求时直接阻断界面</td>
+</tr>
+<tr>
+<td>应用市场自己该更新了</td>
+<td>启动时和手动检查都会问自己；有新版本就在顶部提示，强制更新则不可关闭</td>
+</tr>
+</tbody>
+</table>
+<p>服务器端<strong>没有任何改动</strong>：市场只用已有的公开读接口。</p>
+<h2 id="2-集成契约摘要">2. 集成契约摘要</h2>
+<h3 id="21-用到的接口">2.1 用到的接口</h3>
+<table>
+<thead>
+<tr>
+<th>方法</th>
+<th>路径</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>GET</td>
+<td><code>/v1/info</code></td>
+<td>服务器名、<code>apiVersion</code>、信任的公钥（首次信任用）</td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/v1/apps</code></td>
+<td>应用列表，含各平台各渠道的当前版本</td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/v1/apps/{app}</code></td>
+<td>单个应用</td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/v1/apps/{app}/check?platform=&amp;channel=&amp;versionCode=N</code></td>
+<td>检查更新，返回<strong>签名清单</strong>（市场自己重算结论）</td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/v1/apps/{app}/{platform}/latest?channel=</code></td>
+<td>某渠道当前的签名清单</td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/v1/apps/{app}/{platform}/releases?limit=&amp;before=&amp;includeYanked=1</code></td>
+<td>版本历史</td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/v1/apps/{app}/{platform}/releases/{code}/download</code></td>
+<td>下载（<code>Range</code> / <code>If-Range</code> / <code>ETag</code>=SHA-256）</td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/healthz</code></td>
+<td>连通性</td>
+</tr>
+</tbody>
+</table>
+<p>平台固定为 <code>android</code>（<code>BuildConfig.ANDROID_PLATFORM</code>）；渠道默认 <code>stable</code>，设置页可切 <code>beta</code> 或列表里出现的任意渠道。</p>
+<h3 id="22-关键字段">2.2 关键字段</h3>
+<p><code>Manifest</code>（<strong>只有这些字段被签名覆盖</strong>，<code>keyId</code> 与 <code>signature</code> 除外）：</p>
+<pre><code>app platform channel versionCode versionName file size sha256
+minVersionCode notes(经 hash) publishedAt
+</code></pre>
+<p>签名串逐字节复刻 <code>relproto.Manifest.signingPayload</code>：</p>
+<pre><code>relhub-release-v1
+app=&lt;app&gt;
+platform=&lt;platform&gt;
+channel=&lt;channel&gt;
+versionCode=&lt;n&gt;
+versionName=&lt;...&gt;
+file=&lt;...&gt;
+size=&lt;n&gt;
+sha256=&lt;64 hex&gt;
+minVersionCode=&lt;n&gt;
+publishedAt=&lt;RFC3339&gt;
+notesSha256=&lt;notes 的 UTF-8 字节的 sha256&gt;
+</code></pre>
+<p>每一行以 <code>\n</code> 结尾，包括最后一行。<code>notes</code> 以 hash 入签名，所以说明里的换行、引号、反斜杠都不影响安全性（<code>ManifestTest</code> 用 Go 生成的签名验证这一点：Kotlin 侧只要有一个字节不同就验签失败）。</p>
+<p><strong>客户端自己算结论</strong>，不信服务器返回的布尔值（与 Go SDK 的 <code>settle</code> 一致）：</p>
+<pre><code>updateAvailable = manifest.versionCode &gt; installedVersionCode
+mandatory       = updateAvailable &amp;&amp; manifest.minVersionCode &gt; installedVersionCode
+</code></pre>
+<h3 id="23-错误码">2.3 错误码</h3>
+<p><code>{&quot;error&quot;:{&quot;code&quot;,&quot;message&quot;}}</code>；HTTP 状态与 <code>relproto</code> 一致（400/401/403/404/409/413/503）。客户端另外有本地码：</p>
+<table>
+<thead>
+<tr>
+<th>码</th>
+<th>来源</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>invalid_argument</code></td>
+<td>服务端 / 本地</td>
+<td>参数不合法，<strong>或验签失败</strong></td>
+</tr>
+<tr>
+<td><code>not_found</code></td>
+<td>服务端</td>
+<td>应用 / 版本 / 渠道不存在</td>
+</tr>
+<tr>
+<td><code>conflict</code></td>
+<td>服务端</td>
+<td>发布时 versionCode 不够大</td>
+</tr>
+<tr>
+<td><code>unavailable</code></td>
+<td>服务端</td>
+<td>503、502、504（可重试）</td>
+</tr>
+<tr>
+<td><code>checksum_mismatch</code></td>
+<td>本地</td>
+<td>下载的包与清单不符（会删除文件）</td>
+</tr>
+<tr>
+<td><code>network</code></td>
+<td>本地</td>
+<td>连不上、超时（可重试）</td>
+</tr>
+<tr>
+<td><code>protocol</code></td>
+<td>本地</td>
+<td>服务器答了另一个应用/渠道的清单、JSON 不可读</td>
+</tr>
+</tbody>
+</table>
+<h3 id="24-下载语义与-go-sdk-的-fetch-对齐">2.4 下载语义（与 Go SDK 的 <code>fetch</code> 对齐）</h3>
+<ul>
+<li>目标文件旁写 <code>.part</code>，完成后校验大小 + SHA-256，通过才 rename 成正式文件 —— 半截包永远不会被安装。</li>
+<li>续传：<code>Range: bytes=N-</code> + <code>If-Range: &quot;&lt;sha256&gt;&quot;</code>；<code>206</code> 且 <code>Content-Range</code> 起点匹配才续写，<code>200</code> 从头覆盖，<code>416</code>/错位的 <code>206</code> 删除重下（最多 2 次），5xx/429 重试（3 次，退避）。</li>
+<li>早期拒绝：响应头 <code>X-Content-SHA256</code> 与清单不符时，不读 body 直接失败。</li>
+<li>已存在且校验通过的文件不会重新下载。</li>
+</ul>
+<h2 id="3-工程结构">3. 工程结构</h2>
+<pre><code>android/
+  settings.gradle.kts / build.gradle.kts / gradle.properties   AGP 8.7.3、Kotlin 2.0.21、Compose BOM 2024.12.01
+  app/build.gradle.kts       minSdk 26；BuildConfig 注入服务器地址、公钥、自身 app id、版本号
+  test.sh                    单元测试 + 对临时 relhub 的联测
+  publish.sh                 构建签名 release APK 并发布（版本号 -&gt; versionCode 自动推导）
+  tools/genvectors/main.go   用 Go crypto/ed25519 + 真实 relproto 类型生成测试向量
+  app/src/main/java/dev/relhub/market/
+    core/      没有任何 Android API，全部可在 JVM 上测
+      Crypto.kt sha256/sha512、文件哈希
+      Ed25519.kt RFC 8032 验签（BigInteger，扩展坐标，S&lt;L，非规范编码拒绝）
+      Manifest.kt 签名串、校验规则、验签、downloadPath
+      Models.kt  DTO（org.json 解析，字段与 relproto 一致）
+      Errors.kt  错误码与 HTTP 状态映射
+      Transport.kt HttpURLConnection（可注入）
+      Client.kt  info/apps/check/latest/releases/download（含续传）
+      Decisions.kt 未安装/已最新/可更新/强制 的判定，自更新判定，暂存路径
+    data/      Settings（服务器、渠道、钉住的公钥、包名记忆）、MarketRepository（编排）
+    install/   ApkVerifier（安装前校验）、ApkInstaller（PackageInstaller 会话）
+    ui/        Theme、MarketViewModel、MarketScreen/Home/Detail/Settings、Components
+  app/src/test/java/...     46 个测试（含 7 个被环境变量门控的联测）
+</code></pre>
+<h2 id="4-构建测试发布">4. 构建、测试、发布</h2>
+<pre><code class="language-sh">cd android
+./gradlew assembleDebug            # app/build/outputs/apk/debug/app-debug.apk
+./gradlew testDebugUnitTest        # 纯 JVM 测试（39 个）
+./gradlew lintDebug                # 只有 warning，没有 error
+android/test.sh                     # 单元测试 + 对临时 relhub 的联测（46 个）
+android/test.sh --no-live           # 只跑单元测试
+go run ./android/tools/genvectors &gt; android/app/src/test/resources/relhub-vectors.json   # 重新生成向量（在仓库根目录执行）
+</code></pre>
+<p>构建参数（都进 <code>BuildConfig</code>，改不了运行时值）：</p>
+<table>
+<thead>
+<tr>
+<th>参数</th>
+<th>默认</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>relhubServerUrl</code></td>
+<td><code>https://release.moonl.cloud</code></td>
+<td>服务器地址</td>
+</tr>
+<tr>
+<td><code>relhubPublicKeys</code></td>
+<td>空</td>
+<td>逗号分隔的 base64 公钥；空 = 首次信任（TOFU）</td>
+</tr>
+<tr>
+<td><code>relhubMarketAppId</code></td>
+<td><code>relhub-market</code></td>
+<td>自己在服务器上的 app id</td>
+</tr>
+<tr>
+<td><code>relhubVersionName</code> / <code>relhubVersionCode</code></td>
+<td><code>0.1.0</code> / <code>100</code></td>
+<td>必须是已发布的那个版本</td>
+</tr>
+</tbody>
+</table>
+<p>发布一个市场新版本（签名密钥必须始终相同）：</p>
+<pre><code class="language-sh">export RELHUB_MARKET_KEYSTORE=... RELHUB_MARKET_STORE_PASSWORD=...
+export RELHUB_URL=https://host/release RELHUB_TOKEN=...
+android/publish.sh 0.2.0 --channel beta
+</code></pre>
+<p><code>publish.sh</code> 会拒绝未签名的 release 构建，因为那种包装上去也更新不了自己。</p>
+<h2 id="5-它怎么更新自己">5. 它怎么更新自己</h2>
+<ol>
+<li>启动时（<code>MarketViewModel.init</code> → <code>refresh</code>）和设置页「检查更新」都会 <code>check(relhub-market, android, BuildConfig.VERSION_CODE)</code>；</li>
+<li>清单验签通过、<code>versionCode</code> 比自己大，才算有更新（<code>Decisions.selfUpdate</code>）；<code>minVersionCode</code> 高于自己时为强制更新；</li>
+<li>点更新 → <code>stageSelf</code>：下载（续传）→ 校验大小/SHA-256 → <strong>额外</strong>校验包名必须是 <code>dev.relhub.market</code>、证书必须是当前已安装应用的证书；</li>
+<li><code>PackageInstaller</code> 全屏确认，用户点一次「安装」；装完进程重启，新版本继续用同一套逻辑。</li>
+</ol>
+<p><strong>能，但有两个安卓层面的硬限制，必须说清楚：</strong></p>
+<ul>
+<li><strong>不能静默安装。</strong> 普通应用只能通过 <code>PackageInstaller</code> 让用户点一次确认；真正静默需要设备所有者/系统权限。这是平台规则，不是实现缺陷。</li>
+<li><strong>签名密钥不能换。</strong> 换了密钥，系统安装器会拒绝升级；市场在安装前还会比对证书，失败会给出可读的错误而不是安装器报错。</li>
+</ul>
+<p>其余都是自动的：检查、验签、下载、校验、拉起安装确认。检查失败是静默的（<code>quiet = true</code>），不会用网络错误打断使用；强制更新时会阻断界面直到更新完成。</p>
+<h2 id="6-安全模型">6. 安全模型</h2>
+<table>
+<thead>
+<tr>
+<th>威胁</th>
+<th>对策</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>服务器被入侵，返回恶意清单</td>
+<td>清单必须由<strong>钉住的公钥</strong>签名；<code>BuildConfig.PUBLIC_KEYS</code> 来自构建参数，设置页只能清除/重新信任，不能任意新增</td>
+</tr>
+<tr>
+<td>服务器改包</td>
+<td>下载后核对 <code>size</code> 与 <code>sha256</code>（来自签名清单）；不符即删</td>
+</tr>
+<tr>
+<td>换掉 APK 冒充某应用</td>
+<td>APK 的 <code>versionCode</code> 必须与清单一致；同一 app id 的包名会被记住，变了就拒绝；已安装的同包名应用证书不同则拒绝</td>
+</tr>
+<tr>
+<td>冒充应用市场自己</td>
+<td>自更新要求包名 = <code>dev.relhub.market</code>、证书 = 已安装应用的证书</td>
+</tr>
+<tr>
+<td>中间人</td>
+<td>只用 HTTPS（<code>network_security_config</code> 只对回环/<code>10.0.2.2</code> 放行明文，方便本机调试）</td>
+</tr>
+<tr>
+<td>篡改签名（延展性）</td>
+<td>验签要求 <code>S &lt; L</code> 且 <code>R</code> 逐字节一致，与 Go 的 <code>crypto/ed25519</code> 行为一致</td>
+</tr>
+</tbody>
+</table>
+<p>首次信任（TOFU）是唯一弱点：构建时没带公钥时，市场会信任第一次 <code>/v1/info</code> 给出的密钥，并在设置页用红字标注。要严格就带上 <code>-PrelhubPublicKeys</code>。</p>
+<h2 id="7-已验证与未验证">7. 已验证与未验证</h2>
+<p><strong>已验证</strong></p>
+<ul>
+<li>Ed25519 验签：RFC 8032 前三组向量、真实清单载荷、翻转任意签名字节、换公钥/换消息、长度错误、<code>S+L</code> 可延展签名、非规范 <code>y≥p</code> 公钥、不在曲线上的点 —— 全部拒绝；<code>[L]B</code> 为单位元。向量由 <code>android/tools/genvectors</code>（Go <code>crypto/ed25519</code>）确定性生成。</li>
+<li>清单签名串：Kotlin 重算的字节与 Go 完全一致（Go 生成的签名在 Kotlin 里验得过；改任一字段即失败）。</li>
+<li>下载：全新下载、<code>.part</code> 续传（<code>Range</code>/<code>If-Range</code>）、错位 <code>206</code> 回退重下、校验失败清理、<code>X-Content-SHA256</code> 不符提前拒绝、已存在文件不重复下载、4xx 不重试。</li>
+<li>与<strong>真实服务器</strong>联测（<code>android/test.sh</code>）：临时 <code>relhub serve</code> + 随机回环端口 + 真实发布 → <code>/v1/info</code> 公钥、应用列表、签名清单验签、<code>check</code> 结论、历史、真实包下载并核对 SHA-256、错误公钥被拒、未知应用 404。</li>
+<li>构建：<code>assembleDebug</code>、<code>assembleRelease</code>（未签名时 <code>publish.sh</code> 会拒绝）、<code>lintDebug</code> 无 error；APK 清单确认为 <code>minSdk 26</code>、<code>targetSdk 35</code>、含 <code>INTERNET</code> 与 <code>REQUEST_INSTALL_PACKAGES</code>。</li>
+</ul>
+<p><strong>未验证</strong>（诚实记录）</p>
+<ul>
+<li><strong>真机/模拟器上的安装流程</strong>：这台机器没有 <code>/dev/kvm</code>，无法跑加速的模拟器。<code>PackageInstaller</code> 会话、系统确认对话框、安装结果回传、安装后重启，只在编译层面验证过。</li>
+<li>装完另一个 APK 之后的市场表现（<code>PackageManager</code> 缓存刷新、列表里「已安装」状态更新）。</li>
+<li>深色主题与不同 DPI 的视觉细节（只有 Compose 编译与逻辑测试）。</li>
+<li>主机的 <code>tailnet</code> 地址在手机上的可达性（需要设备在同一 tailnet，或经反向代理）。</li>
+</ul>
+<h2 id="8-排障">8. 排障</h2>
+<table>
+<thead>
+<tr>
+<th>现象</th>
+<th>处理</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>列表空的，顶部显示服务器地址</td>
+<td>拉一下刷新；确认手机能打开 <code>https://host/release/healthz</code>（tailnet 内）</td>
+</tr>
+<tr>
+<td>「校验失败：signature is not from a trusted release key」</td>
+<td>服务器换过签名密钥，或钉住的公钥不是这台服务器的。设置页核对公钥，必要时「忘记公钥」重新信任</td>
+</tr>
+<tr>
+<td>「服务器上没有这个应用或版本」</td>
+<td>该 app id 在这台服务器上没有发布 <code>android</code> 平台，或渠道不对（切 <code>stable</code>/<code>beta</code> 试试）</td>
+</tr>
+<tr>
+<td>点安装没反应，弹「需要安装权限」</td>
+<td>系统设置 → 应用 → Relhub Market → 允许安装未知应用</td>
+</tr>
+<tr>
+<td>提示「… is installed and signed by another key」</td>
+<td>手机上那个包是别的密钥签的（例如先装过 debug 版）。卸载旧包再装，或统一签名密钥</td>
+</tr>
+<tr>
+<td>应用市场自己的更新装不上</td>
+<td>检查是否换了签名密钥；<code>publish.sh</code> 用固定 keystore 构建</td>
+</tr>
+<tr>
+<td>下载中断</td>
+<td>再点一次即可续传，<code>.part</code> 会被复用</td>
+</tr>
+<tr>
+<td>想看服务器给了什么</td>
+<td>设置页显示了服务器名与钉住的公钥；协议细节见 <a href="docs/REST-API">REST-API</a></td>
+</tr>
+</tbody>
+</table>
+<h2 id="9-与-go--c-sdk-的差异">9. 与 Go / C# SDK 的差异</h2>
+<table>
+<thead>
+<tr>
+<th>能力</th>
+<th>Go SDK</th>
+<th>C# SDK</th>
+<th>Android 市场</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>验签</td>
+<td><code>crypto/ed25519</code></td>
+<td>自实现</td>
+<td>自实现（Kotlin，API 26+）</td>
+</tr>
+<tr>
+<td>检查/监听新版本</td>
+<td><code>Check</code> / <code>Watch</code> / <code>WatchLoop</code></td>
+<td><code>Check</code> / 长轮询</td>
+<td>仅 <code>Check</code>（前台手动/启动）</td>
+</tr>
+<tr>
+<td>备用服务器故障转移</td>
+<td><code>WithFallbackURLs</code></td>
+<td>未实现</td>
+<td>未实现（只连一个地址）</td>
+</tr>
+<tr>
+<td>发布 / 管理</td>
+<td>有</td>
+<td>有</td>
+<td><strong>只读</strong>，没有 token</td>
+</tr>
+<tr>
+<td>安装</td>
+<td>不涉及</td>
+<td>不涉及</td>
+<td>PackageInstaller 全屏确认</td>
+</tr>
+<tr>
+<td>包校验</td>
+<td>大小 + SHA-256</td>
+<td>大小 + SHA-256</td>
+<td>大小 + SHA-256 + 包名记忆 + 证书一致性</td>
+</tr>
+</tbody>
+</table>
