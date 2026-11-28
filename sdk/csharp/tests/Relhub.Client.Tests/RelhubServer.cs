@@ -140,8 +140,7 @@ public sealed class RelhubServer : IAsyncLifetime
         await zig.WaitForExitAsync();
         if (zig.ExitCode != 0)
         {
-            throw new InvalidOperationException("zig build failed:
-" + errors);
+            throw new InvalidOperationException("zig build failed:" + Environment.NewLine + errors);
         }
         var output = Path.Combine(repo.FullName, "zig-out", "bin", OperatingSystem.IsWindows() ? "relhub.exe" : "relhub");
         return output;
